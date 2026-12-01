@@ -1,0 +1,6 @@
+{
+  "name": "EduPulse — Inter-School Ecosystem",
+  "description": "Unified inter-school digital learning, assessment, and innovation ecosystem for EduPulse partner schools featuring Student, Teacher, and Administrator portals, Gemini AI Studio, SmartAttend QR, StudyFlow, StudentWell, Digital Library, Lab Resources, EduPulse Drive LCMS, and Google Workspace.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

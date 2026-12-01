@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hope Drive — AI Glassmorphism File Explorer</title>
+  <style>
+    :root {
+      --bg-gradient: radial-gradient(circle at 12% 18%, #1e1b4b 0%, #0f172a 42%, #090d16 100%);
+      --orb-1: rgba(99, 102, 241, 0.35);
+      --orb-2: rgba(236, 72, 153, 0.25);
+      --orb-3: rgba(14, 165, 233, 0.28);
+      --glass-bg: rgba(255, 255, 255, 0.07);
+      --glass-bg-hover: rgba(255, 255, 255, 0.13);
+      --glass-panel: rgba(15, 23, 42, 0.58);
+      --glass-border: rgba(255, 255, 255, 0.15);
+      --glass-highlight: rgba(255, 255, 255, 0.25);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent: #38bdf8;
+      --accent-glow: rgba(56, 189, 248, 0.35);
+      --ai-gradient: linear-gradient(135deg, #38bdf8, #818cf8, #e879f9);
+      --danger: #f43f5e;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+
+    [data-theme="light"] {
+      --bg-gradient: radial-gradient(circle at 15% 15%, #e0e7ff 0%, #f1f5f9 48%, #e2e8f0 100%);
+      --orb-1: rgba(99, 102, 241, 0.22);
+      --orb-2: rgba(236, 72, 153, 0.16);
+      --orb-3: rgba(14, 165, 233, 0.22);
+      --glass-bg: rgba(255, 255, 255, 0.58);
+      --glass-bg-hover: rgba(255, 255, 255, 0.82);
+      --glass-panel: rgba(255, 255, 255, 0.72);
+      --glass-border: rgba(255, 255, 255, 0.75);
+      --glass-highlight: rgba(255, 255, 255, 0.95);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --accent: #0284c7;
+      --accent-glow: rgba(2, 132, 199, 0.25);
+      --shadow: 0 20px 50px rgba(15, 23, 42, 0.1);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg-gradient);
+      color: var(--text-primary);
+      overflow-x: hidden;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+      transition: background 0.4s ease, color 0.3s ease;
+    }
+
+    /* Ambient Mesh Orbs */
+    .orb {
+      position: fixed;
+      border-radius: 50%;
+      filter: blur(85px);
+      z-index: 0;
+      pointer-events: none;
+      animation: float 16s ease-in-out infinite alternate;
+    }
+    .orb-1 { width: 420px; height: 420px; background: var(--orb-1); top: -80px; left: -60px; }
+    .orb-2 { width: 380px; height: 380px; background: var(--orb-2); bottom: -90px; right: -40px; animation-delay: -5s; }
+    .orb-3 { width: 300px; height: 300px; background: var(--orb-3); top: 45%; left: 52%; animation-delay: -9s; }
+
+    @keyframes float {
+      0% { transform: translate(0, 0) scale(1); }
+      100% { transform: translate(30px, -25px) scale(1.08); }
+    }
+
+    /* Main App Shell */
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 1240px;
+      height: 88vh;
+      min-height: 680px;
+      background: var(--glass-panel);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--glass-border);
+      border-radius: 28px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Top Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--glass-border);
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: var(--ai-gradient);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 800;
+      font-size: 18px;
+      box-shadow: 0 6px 18px var(--accent-glow);
+    }
+
+    .brand-title h1 {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-title span {
+      font-size: 11px;
+      color: var(--text-secondary);
+      display: block;
+    }
+
+    /* Cx-style Main Tabs */
+    .nav-tabs {
+      display: flex;
+      background: var(--glass-bg);
+      padding: 4px;
+      border-radius: 14px;
+      border: 1px solid var(--glass-border);
+      gap: 4px;
+    }
+
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 8px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nav-tab:hover {
+      color: var(--text-primary);
+      background: var(--glass-bg-hover);
+    }
+
+    .nav-tab.active {
+      background: var(--glass-bg-hover);
+      color: var(--text-primary);
+      box-shadow: 0 2px 10px rgba(0,0,0,0.12);
+      border: 1px solid var(--glass-border);
+    }
+
+    .nav-tab.ai-tab.active {
+      background: var(--ai-gradient);
+      color: #ffffff;
+      border: none;
+    }
+
+    /* Search & Controls */
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .ai-search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .ai-search-box input {
+      width: 270px;
+      padding: 9px 14px 9px 36px;
+      border-radius: 12px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-bg);
+      color: var(--text-primary);
+      font-size: 13px;
+      outline: none;
+      transition: all 0.25s ease;
+    }
+
+    .ai-search-box input:focus {
+      width: 320px;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-glow);
+    }
+
+    .ai-search-box svg {
+      position: absolute;
+      left: 11px;
+      width: 16px;
+      height: 16px;
+      color: var(--accent);
+    }
+
+    .icon-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-bg);
+      color: var(--text-primary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--glass-bg-hover);
+      transform: translateY(-1px);
+    }
+
+    /* Workspace Body */
+    .workspace {
+      display: grid;
+      grid-template-columns: 245px 1fr 310px;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* Left Sidebar: Unified Storage Layer */
+    .sidebar {
+      border-right: 1px solid var(--glass-border);
+      padding: 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      overflow-y: auto;
+    }
+
+    .sidebar-section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      font-weight: 700;
+      padding: 0 10px;
+      margin-bottom: 6px;
+    }
+
+    .storage-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 13px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      border: 1px solid transparent;
+      margin-bottom: 4px;
+    }
+
+    .storage-item:hover {
+      background: var(--glass-bg);
+    }
+
+    .storage-item.active {
+      background: var(--glass-bg-hover);
+      border-color: var(--glass-border);
+    }
+
+    .storage-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      font-size: 15px;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+    }
+
+    .storage-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .storage-meta .name {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .storage-meta .sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .mini-bar {
+      height: 4px;
+      background: rgba(148, 163, 184, 0.2);
+      border-radius: 4px;
+      margin-top: 5px;
+      overflow: hidden;
+    }
+
+    .mini-bar-fill {
+      height: 100%;
+      border-radius: 4px;
+      background: var(--ai-gradient);
+    }
+
+    /* LAN FTP Server Card */
+    .ftp-card {
+      margin-top: auto;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      padding: 12px;
+    }
+
+    .ftp-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .toggle-switch {
+      width: 38px;
+      height: 20px;
+      background: rgba(148, 163, 184, 0.3);
+      border-radius: 20px;
+      position: relative;
+      cursor: pointer;
+      transition: 0.25s;
+    }
+
+    .toggle-switch::after {
+      content: "";
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #fff;
+      top: 3px;
+      left: 3px;
+      transition: 0.25s;
+    }
+
+    .toggle-switch.on {
+      background: var(--success);
+    }
+
+    .toggle-switch.on::after {
+      left: 21px;
+    }
+
+    .ftp-status {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    /* Center Main View */
+    .main-view {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding: 18px 22px;
+      gap: 16px;
+    }
+
+    /* Storage Dashboard Rings (Cx Home View) */
+    .dashboard-cards {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .ring-card {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 18px;
+      padding: 14px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .ring-card:hover {
+      background: var(--glass-bg-hover);
+      transform: translateY(-2px);
+    }
+
+    .ring-svg {
+      width: 52px;
+      height: 52px;
+      transform: rotate(-90deg);
+    }
+
+    .ring-bg {
+      fill: none;
+      stroke: rgba(148, 163, 184, 0.2);
+      stroke-width: 5;
+    }
+
+    .ring-progress {
+      fill: none;
+      stroke-width: 5;
+      stroke-linecap: round;
+    }
+
+    .ring-info h4 {
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .ring-info p {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    /* Breadcrumb & Action Toolbar */
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 14px;
+      padding: 8px 14px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .breadcrumbs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .crumb {
+      cursor: pointer;
+      color: var(--text-secondary);
+      padding: 3px 7px;
+      border-radius: 7px;
+    }
+
+    .crumb:hover, .crumb.current {
+      color: var(--text-primary);
+      background: var(--glass-bg-hover);
+    }
+
+    .toolbar-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .pill-btn {
+      border: 1px solid var(--glass-border);
+      background: var(--glass-bg);
+      color: var(--text-primary);
+      padding: 6px 12px;
+      border-radius: 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: 0.2s;
+    }
+
+    .pill-btn:hover {
+      background: var(--glass-bg-hover);
+    }
+
+    .pill-btn.ai-glow {
+      background: var(--ai-gradient);
+      color: #fff;
+      border: none;
+      box-shadow: 0 4px 15px var(--accent-glow);
+    }
+
+    /* File Grid / List */
+    .file-container {
+      flex: 1;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .file-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+      gap: 12px;
+    }
+
+    .file-card {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      padding: 14px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .file-card:hover {
+      background: var(--glass-bg-hover);
+      transform: translateY(-2px);
+      border-color: var(--glass-highlight);
+    }
+
+    .file-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-glow);
+      background: var(--glass-bg-hover);
+    }
+
+    .file-badge {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 20px;
+      background: rgba(56, 189, 248, 0.2);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .file-badge.dup {
+      background: rgba(244, 63, 94, 0.2);
+      color: #fb7185;
+      border-color: rgba(244, 63, 94, 0.35);
+    }
+
+    .file-icon {
+      font-size: 30px;
+      width: 46px;
+      height: 46px;
+      border-radius: 12px;
+      background: var(--glass-bg);
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--glass-border);
+    }
+
+    .file-name {
+      font-size: 13px;
+      font-weight: 600;
+      word-break: break-word;
+      line-height: 1.3;
+    }
+
+    .file-meta {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: auto;
+    }
+
+    /* Right Panel: Hope AI Copilot & File Inspector */
+    .ai-panel {
+      border-left: 1px solid var(--glass-border);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      background: rgba(0, 0, 0, 0.08);
+    }
+
+    .ai-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .ai-header h3 {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .ai-chip {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 20px;
+      background: var(--ai-gradient);
+      color: #fff;
+    }
+
+    .inspector-box {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      padding: 14px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .inspector-box h4 {
+      font-size: 13px;
+      margin-bottom: 6px;
+      color: var(--text-primary);
+    }
+
+    .inspector-box p {
+      color: var(--text-secondary);
+    }
+
+    .ai-quick-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .ai-action-card {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 14px;
+      padding: 11px 12px;
+      cursor: pointer;
+      transition: 0.2s;
+      text-align: left;
+      color: var(--text-primary);
+    }
+
+    .ai-action-card:hover {
+      background: var(--glass-bg-hover);
+      border-color: var(--accent);
+    }
+
+    .ai-action-card strong {
+      display: block;
+      font-size: 12px;
+      margin-bottom: 2px;
+    }
+
+    .ai-action-card span {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+
+    .ai-chat-log {
+      flex: 1;
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 140px;
+    }
+
+    .msg {
+      padding: 8px 11px;
+      border-radius: 12px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .msg.ai {
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: var(--text-primary);
+    }
+
+    .msg.user {
+      background: var(--glass-bg-hover);
+      align-self: flex-end;
+      color: var(--text-primary);
+    }
+
+    .chat-input-row {
+      display: flex;
+      gap: 6px;
+    }
+
+    .chat-input-row input {
+      flex: 1;
+      padding: 9px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--glass-border);
+      background: var(--glass-bg);
+      color: var(--text-primary);
+      font-size: 12px;
+      outline: none;
+    }
+
+    /* Toast Notification */
+    .toast {
+      position: fixed;
+      bottom: 28px;
+      left: 50%;
+      transform: translateX(-50%) translateY(80px);
+      background: var(--glass-panel);
+      backdrop-filter: blur(20px);
+      border: 1px solid var(--glass-highlight);
+      color: var(--text-primary);
+      padding: 10px 20px;
+      border-radius: 14px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+      z-index: 100;
+      opacity: 0;
+      transition: all 0.3s ease;
+    }
+
+    .toast.show {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+    }
+
+    /* Responsive */
+    @media (max-width: 980px) {
+      .workspace { grid-template-columns: 200px 1fr; }
+      .ai-panel { display: none; }
+    }
+    @media (max-width: 720px) {
+      .app-shell { height: auto; min-height: 92vh; }
+      .workspace { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .dashboard-cards { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="orb orb-1"></div>
+  <div class="orb orb-2"></div>
+  <div class="orb orb-3"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">H</div>
+        <div class="brand-title">
+          <h1>Hope Drive</h1>
+          <span>Unified AI Storage Client</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" id="mainTabs">
+        <button class="nav-tab active" data-tab="local">Local</button>
+        <button class="nav-tab" data-tab="library">Library</button>
+        <button class="nav-tab" data-tab="network">Network</button>
+        <button class="nav-tab ai-tab" data-tab="ai">✦ Hope AI</button>
+      </nav>
+
+      <div class="top-actions">
+        <div class="ai-search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input type="text" id="semanticSearch" placeholder="Semantic AI search (e.g. 'receipts', 'code')..." />
+        </div>
+        <button class="icon-btn" id="themeToggle" title="Toggle Light/Dark Glass">🌓</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar: Unified Storage & Protocols -->
+      <aside class="sidebar">
+        <div>
+          <div class="sidebar-section-title">Local Storage</div>
+          <div class="storage-item active" data-source="internal">
+            <div class="storage-icon">📱</div>
+            <div class="storage-meta">
+              <div class="name">Main Storage</div>
+              <div class="sub">84.2 GB / 128 GB</div>
+              <div class="mini-bar"><div class="mini-bar-fill" style="width: 66%;"></div></div>
+            </div>
+          </div>
+          <div class="storage-item" data-source="sdcard">
+            <div class="storage-icon">💾</div>
+            <div class="storage-meta">
+              <div class="name">SD Card (SanDisk)</div>
+              <div class="sub">19.5 GB / 64 GB</div>
+              <div class="mini-bar"><div class="mini-bar-fill" style="width: 30%;"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="sidebar-section-title">Cloud & Network</div>
+          <div class="storage-item" data-source="gdrive">
+            <div class="storage-icon">☁️</div>
+            <div class="storage-meta">
+              <div class="name">Google Drive</div>
+              <div class="sub">Connected • 15 GB</div>
+            </div>
+          </div>
+          <div class="storage-item" data-source="smb">
+            <div class="storage-icon">🖥️</div>
+            <div class="storage-meta">
+              <div class="name">Home NAS (SMB)</div>
+              <div class="sub">192.168.1.42</div>
+            </div>
+          </div>
+          <div class="storage-item" data-source="sftp">
+            <div class="storage-icon">🔐</div>
+            <div class="storage-meta">
+              <div class="name">Prod Server (SFTP)</div>
+              <div class="sub">SSH Key Active</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cx-style Access from PC FTP Toggle -->
+        <div class="ftp-card">
+          <div class="ftp-header">
+            <span>Access from PC (FTP)</span>
+            <div class="toggle-switch" id="ftpToggle"></div>
+          </div>
+          <div class="ftp-status" id="ftpStatus">Server stopped • Tap to share</div>
+        </div>
+      </aside>
+
+      <!-- Center Main Area -->
+      <main class="main-view">
+        <!-- Storage Rings Overview -->
+        <section class="dashboard-cards">
+          <div class="ring-card" onclick="filterByCategory('all')">
+            <svg class="ring-svg" viewBox="0 0 60 60">
+              <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+              <circle class="ring-progress" cx="30" cy="30" r="24" stroke="#38bdf8" stroke-dasharray="150.8" stroke-dashoffset="51"></circle>
+            </svg>
+            <div class="ring-info">
+              <h4>Internal Flash</h4>
+              <p>66% used • 43.8 GB free</p>
+            </div>
+          </div>
+
+          <div class="ring-card" onclick="runSmartClean()">
+            <svg class="ring-svg" viewBox="0 0 60 60">
+              <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+              <circle class="ring-progress" cx="30" cy="30" r="24" stroke="#e879f9" stroke-dasharray="150.8" stroke-dashoffset="115"></circle>
+            </svg>
+            <div class="ring-info">
+              <h4>AI Junk & Cache</h4>
+              <p>3.4 GB reclaimable</p>
+            </div>
+          </div>
+
+          <div class="ring-card" onclick="filterByCategory('cloud')">
+            <svg class="ring-svg" viewBox="0 0 60 60">
+              <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+              <circle class="ring-progress" cx="30" cy="30" r="24" stroke="#10b981" stroke-dasharray="150.8" stroke-dashoffset="85"></circle>
+            </svg>
+            <div class="ring-info">
+              <h4>Unified Cloud</h4>
+              <p>3 accounts synced</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Breadcrumb & Smart Actions -->
+        <div class="toolbar">
+          <div class="breadcrumbs" id="breadcrumbs">
+            <span class="crumb current" onclick="resetFolder()">/storage/emulated/0</span>
+          </div>
+          <div class="toolbar-actions">
+            <button class="pill-btn" onclick="openUploadPicker()">+ Import File</button>
+            <button class="pill-btn" onclick="batchAiRename()">✦ AI Rename</button>
+            <button class="pill-btn ai-glow" onclick="smartTidyFolder()">✦ Smart Tidy</button>
+          </div>
+        </div>
+
+        <input type="file" id="realFileInput" multiple style="display:none" />
+
+        <!-- File Explorer Grid -->
+        <div class="file-container">
+          <div class="file-grid" id="fileGrid"></div>
+        </div>
+      </main>
+
+      <!-- Right Sidebar: Hope AI Assistant & Inspector -->
+      <aside class="ai-panel">
+        <div class="ai-header">
+          <h3>✦ Hope AI Copilot</h3>
+          <span class="ai-chip">On-Device + Cloud</span>
+        </div>
+
+        <div class="inspector-box" id="inspectorBox">
+          <h4>Select any file to inspect</h4>
+          <p>Click a file to generate an instant AI summary, extract metadata, or detect semantic duplicates.</p>
+        </div>
+
+        <div class="ai-quick-actions">
+          <button class="ai-action-card" onclick="summarizeSelected()">
+            <strong>📄 Summarize Selected File</strong>
+            <span>Extract key takeaways & action items</span>
+          </button>
+          <button class="ai-action-card" onclick="detectDuplicates()">
+            <strong>🔍 Perceptual Duplicate Scan</strong>
+            <span>Find blurry photos & redundant PDFs</span>
+          </button>
+        </div>
+
+        <div class="ai-chat-log" id="chatLog">
+          <div class="msg ai">Hi! I'm <strong>Hope AI</strong>. Ask me to find files by meaning, organize messy downloads, or summarize documents.</div>
+        </div>
+
+        <div class="chat-input-row">
+          <input type="text" id="aiChatInput" placeholder="Ask Hope AI about your files..." />
+          <button class="icon-btn" onclick="sendAiChat()">➤</button>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    // Sample Unified File System Data
+    let files = [
+      { id: 1, name: "Android", type: "folder", icon: "📁", size: "12 items", source: "internal", tags: ["system", "app data", "shizuku"], summary: "Sandboxed app directories. Accessible via Shizuku ADB bridge." },
+      { id: 2, name: "Downloads", type: "folder", icon: "📥", size: "28 items", source: "internal", tags: ["downloads", "recent", "messy"], summary: "Contains mixed PDFs, receipts, and camera exports ready for Smart Tidy." },
+      { id: 3, name: "IMG_20261124_1842.jpg", type: "image", icon: "🖼️", size: "4.2 MB", source: "internal", badge: "AI Tagged", tags: ["receipt", "electricity", "invoice", "utility", "photo"], summary: "OCR Detected: Electricity utility receipt dated Nov 24, 2026. Total: 42,500 RWF." },
+      { id: 4, name: "IMG_20261124_1843_copy.jpg", type: "image", icon: "🖼️", size: "4.1 MB", source: "internal", badge: "98% Dup", dup: true, tags: ["receipt", "duplicate", "photo"], summary: "Near-identical perceptual match (98.4%) to IMG_20261124_1842.jpg. Safe to delete." },
+      { id: 5, name: "scan0049_final.pdf", type: "pdf", icon: "📕", size: "1.8 MB", source: "internal", badge: "Summary", tags: ["contract", "architecture", "proposal", "pdf"], summary: "8-page software architecture proposal covering edge caching, zero-trust auth, and offline sync." },
+      { id: 6, name: "hope_drive_api.kt", type: "code", icon: "⚡", size: "34 KB", source: "internal", badge: "Kotlin", tags: ["code", "kotlin", "android", "storage", "smb"], summary: "Kotlin coroutine adapter wrapping SMBj and SFTP streams into a unified DocumentFile interface." },
+      { id: 7, name: "Whiteboard_Sprint_Q4.png", type: "image", icon: "🧠", size: "3.6 MB", source: "gdrive", badge: "Cloud", tags: ["whiteboard", "diagram", "sprint", "notes"], summary: "Vision AI detected 4 microservices boxes and a timeline arrow labeled 'Q4 Release'." },
+      { id: 8, name: "Backup_Archive_2026.7z", type: "archive", icon: "🗜️", size: "612 MB", source: "smb", badge: "SMB NAS", tags: ["archive", "zip", "7z", "backup"], summary: "Encrypted 7z archive stored on Home NAS (192.168.1.42)." },
+      { id: 9, name: "prod_nginx_config.conf", type: "code", icon: "🔐", size: "12 KB", source: "sftp", badge: "SFTP", tags: ["server", "nginx", "config", "ssl"], summary: "Reverse proxy config with HTTP/3 QUIC enabled and Brotli compression." }
+    ];
+
+    let selectedFile = null;
+    let currentSource = "all";
+
+    const fileGrid = document.getElementById("fileGrid");
+    const inspectorBox = document.getElementById("inspectorBox");
+    const chatLog = document.getElementById("chatLog");
+
+    function showToast(msg) {
+      const toast = document.getElementById("toast");
+      toast.textContent = msg;
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 2800);
+    }
+
+    function renderFiles(list) {
+      fileGrid.innerHTML = "";
+      if (!list.length) {
+        fileGrid.innerHTML = `<div style="grid-column: 1/-1; text-align:center; padding:40px; color:var(--text-secondary);">No matching files found for your query.</div>`;
+        return;
+      }
+
+      list.forEach(file => {
+        const card = document.createElement("div");
+        card.className = "file-card" + (selectedFile && selectedFile.id === file.id ? " selected" : "");
+        card.innerHTML = `
+          ${file.badge ? `<span class="file-badge ${file.dup ? 'dup' : ''}">${file.badge}</span>` : ""}
+          <div class="file-icon">${file.icon}</div>
+          <div class="file-name">${file.name}</div>
+          <div class="file-meta">${file.size} • ${file.source.toUpperCase()}</div>
+        `;
+        card.onclick = () => selectFile(file);
+        fileGrid.appendChild(card);
+      });
+    }
+
+    function selectFile(file) {
+      selectedFile = file;
+      renderFiles(getFilteredFiles());
+      inspectorBox.innerHTML = `
+        <h4>${file.icon} ${file.name}</h4>
+        <p style="margin-bottom:8px;"><strong>Location:</strong> ${file.source.toUpperCase()} • ${file.size}</p>
+        <p><strong>✦ AI Insight:</strong> ${file.summary}</p>
+      `;
+    }
+
+    function getFilteredFiles() {
+      const q = document.getElementById("semanticSearch").value.trim().toLowerCase();
+      return files.filter(f => {
+        const matchesSource = currentSource === "all" || f.source === currentSource || (currentSource === "cloud" && ["gdrive", "smb", "sftp"].includes(f.source));
+        if (!matchesSource) return false;
+        if (!q) return true;
+        return (
+          f.name.toLowerCase().includes(q) ||
+          f.summary.toLowerCase().includes(q) ||
+          f.tags.some(t => t.includes(q) || q.includes(t))
+        );
+      });
+    }
+
+    // Semantic Search Listener
+    document.getElementById("semanticSearch").addEventListener("input", () => {
+      renderFiles(getFilteredFiles());
+    });
+
+    // Left Sidebar Storage Switcher
+    document.querySelectorAll(".storage-item").forEach(item => {
+      item.addEventListener("click", () => {
+        document.querySelectorAll(".storage-item").forEach(i => i.classList.remove("active"));
+        item.classList.add("active");
+        currentSource = item.dataset.source;
+        document.getElementById("breadcrumbs").innerHTML = `<span class="crumb current">/${currentSource}/root</span>`;
+        renderFiles(getFilteredFiles());
+      });
+    });
+
+    // Top Nav Tabs
+    document.querySelectorAll(".nav-tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
+        tab.classList.add("active");
+        const mode = tab.dataset.tab;
+        if (mode === "local") currentSource = "internal";
+        else if (mode === "network") currentSource = "cloud";
+        else currentSource = "all";
+        renderFiles(getFilteredFiles());
+        showToast(`Switched view to ${tab.textContent.trim()}`);
+      });
+    });
+
+    // Theme Toggle (Dark Glass <-> Light Glass)
+    document.getElementById("themeToggle").addEventListener("click", () => {
+      const html = document.documentElement;
+      const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      html.setAttribute("data-theme", next);
+      showToast(`${next === "dark" ? "Dark" : "Light"} Glass theme active`);
+    });
+
+    // FTP Server Toggle
+    const ftpToggle = document.getElementById("ftpToggle");
+    const ftpStatus = document.getElementById("ftpStatus");
+    ftpToggle.addEventListener("click", () => {
+      ftpToggle.classList.toggle("on");
+      const active = ftpToggle.classList.contains("on");
+      ftpStatus.textContent = active ? "ftp://192.168.1.108:2121 (Active)" : "Server stopped • Tap to share";
+      showToast(active ? "Local FTP Server started on port 2121" : "Local FTP Server stopped");
+    });
+
+    // AI Features
+    function batchAiRename() {
+      let renamedCount = 0;
+      files = files.map(f => {
+        if (f.name === "IMG_20261124_1842.jpg") {
+          renamedCount++;
+          return { ...f, name: "2026-11-24_Electricity_Receipt.jpg", badge: "AI Renamed" };
+        }
+        if (f.name === "scan0049_final.pdf") {
+          renamedCount++;
+          return { ...f, name: "Architecture_Proposal_2026.pdf", badge: "AI Renamed" };
+        }
+        return f;
+      });
+      renderFiles(getFilteredFiles());
+      showToast(renamedCount ? `✦ AI renamed ${renamedCount} cryptic files based on content!` : "All filenames are already descriptive.");
+    }
+
+    function smartTidyFolder() {
+      files.unshift({
+        id: Date.now(),
+        name: "AI_Organized_Finance_2026",
+        type: "folder",
+        icon: "✨",
+        size: "2 receipts grouped",
+        source: "internal",
+        badge: "Smart Folder",
+        tags: ["finance", "receipts", "organized"],
+        summary: "Auto-clustered folder grouping utility receipts and invoices."
+      });
+      renderFiles(getFilteredFiles());
+      appendChat("ai", "✦ <strong>Smart Tidy complete:</strong> Grouped your utility receipts into <em>AI_Organized_Finance_2026</em>.");
+      showToast("Smart Tidy clustered your files!");
+    }
+
+    function detectDuplicates() {
+      currentSource = "all";
+      const dups = files.filter(f => f.dup);
+      renderFiles(dups);
+      appendChat("ai", `🔍 Found <strong>${dups.length} near-duplicate file</strong> (98.4% visual match) saving 4.1 MB.`);
+    }
+
+    function summarizeSelected() {
+      if (!selectedFile) {
+        showToast("Select a file first to summarize");
+        return;
+      }
+      appendChat("ai", `📄 <strong>Summary of ${selectedFile.name}:</strong> ${selectedFile.summary}`);
+    }
+
+    function runSmartClean() {
+      showToast("✦ AI Cleaner freed 3.4 GB of residual app cache!");
+      appendChat("ai", "🧹 Cleared 3.4 GB of redundant thumbnails and temp APK caches.");
+    }
+
+    function filterByCategory(cat) {
+      currentSource = cat;
+      renderFiles(getFilteredFiles());
+    }
+
+    function resetFolder() {
+      currentSource = "all";
+      document.getElementById("semanticSearch").value = "";
+      renderFiles(files);
+    }
+
+    // Real Local File Import (HTML5 File API)
+    function openUploadPicker() {
+      document.getElementById("realFileInput").click();
+    }
+
+    document.getElementById("realFileInput").addEventListener("change", (e) => {
+      const imported = Array.from(e.target.files);
+      imported.forEach((f, idx) => {
+        const sizeKB = Math.max(1, Math.round(f.size / 1024));
+        files.unshift({
+          id: Date.now() + idx,
+          name: f.name,
+          type: "file",
+          icon: f.type.startsWith("image/") ? "🖼️" : "📄",
+          size: sizeKB > 1024 ? (sizeKB / 1024).toFixed(1) + " MB" : sizeKB + " KB",
+          source: "internal",
+          badge: "Imported",
+          tags: [f.name.toLowerCase(), "imported", "local"],
+          summary: `Imported local file (${f.type || "unknown format"}). Ready for AI indexing.`
+        });
+      });
+      renderFiles(getFilteredFiles());
+      showToast(`Imported ${imported.length} file(s) into Hope Drive`);
+    });
+
+    // AI Chat Logic
+    function appendChat(role, html) {
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.innerHTML = html;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    function sendAiChat() {
+      const input = document.getElementById("aiChatInput");
+      const text = input.value.trim();
+      if (!text) return;
+      appendChat("user", text);
+      input.value = "";
+
+      setTimeout(() => {
+        const lower = text.toLowerCase();
+        if (lower.includes("receipt") || lower.includes("bill")) {
+          document.getElementById("semanticSearch").value = "receipt";
+          renderFiles(getFilteredFiles());
+          appendChat("ai", "Found 2 electricity receipt images from Nov 24, 2026 (42,500 RWF). One is flagged as a 98% duplicate.");
+        } else if (lower.includes("code") || lower.includes("kotlin")) {
+          document.getElementById("semanticSearch").value = "code";
+          renderFiles(getFilteredFiles());
+          appendChat("ai", "Filtered to your source files: <code>hope_drive_api.kt</code> and <code>prod_nginx_config.conf</code>.");
+        } else {
+          appendChat("ai", `I scanned ${files.length} indexed items across Local, Google Drive, SMB, and SFTP. Try asking about <em>"receipts"</em>, <em>"whiteboard"</em>, or click <strong>Smart Tidy</strong>.`);
+        }
+      }, 350);
+    }
+
+    document.getElementById("aiChatInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendAiChat();
+    });
+
+    // Initial Render
+    renderFiles(files);
+  </script>
+</body>
+</html>
