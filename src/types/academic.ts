@@ -425,6 +425,11 @@ export interface SchoolClass {
   gradeLevel: string;
   schoolId?: string;
   schoolName?: string;
+  orgDomain?: string;
+  allowedDomains?: string[];
+  visibilityScope?: 'DOMAIN_ONLY' | 'DOMAIN_AND_JOIN_CODE' | 'PUBLIC';
+  inviteCodePreview?: string;
+  invitedStudentIds?: string[];
   subjectId: string;
   subjectName?: string;
   teacherId: string;
@@ -439,11 +444,30 @@ export interface SchoolClass {
   createdBy: string;
 }
 
+export interface ClassJoinInvite {
+  id: string;
+  classId: string;
+  className: string;
+  schoolId?: string;
+  schoolName?: string;
+  orgDomain?: string;
+  teacherId: string;
+  teacherName: string;
+  codePreview: string;
+  active: boolean;
+  usesCount: number;
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface Enrollment {
   id: string;
   classId: string;
   className?: string;
   schoolId?: string;
+  orgDomain?: string;
+  inviteCodeHash?: string;
   studentId: string;
   studentName: string;
   studentEmail?: string;
@@ -519,12 +543,50 @@ export interface Assessment {
   createdAt?: unknown;
 }
 
+export type GradebookWorkCategory = 'ASSIGNMENT' | 'QUIZ' | 'TEST' | 'EXAM' | 'LAB_PRACTICAL' | 'PROJECT';
+
+export interface GradebookWorkColumn {
+  id: string;
+  title: string;
+  category: GradebookWorkCategory;
+  maxScore: number;
+  date?: string;
+  weightPct?: number;
+}
+
+export interface Gradebook {
+  id: string;
+  title: string;
+  description?: string;
+  termLabel?: string;
+  classId: string;
+  className: string;
+  schoolId?: string;
+  schoolName?: string;
+  orgDomain: string;
+  allowedDomains: string[];
+  invitedStudentIds?: string[];
+  teacherId: string;
+  createdBy: string;
+  createdByName: string;
+  createdByRole: 'TEACHER' | 'ADMINISTRATOR';
+  workColumns: GradebookWorkColumn[];
+  status: 'ACTIVE' | 'ARCHIVED';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface GradeRecord {
   id: string;
   classId: string;
   schoolId?: string;
+  orgDomain?: string;
+  gradebookId?: string;
+  gradebookName?: string;
+  workColumnId?: string;
   assessmentId: string;
   assessmentTitle?: string;
+  sourceType?: 'ASSESSMENT' | 'ASSIGNMENT' | 'GOOGLE_FORM' | 'GRADEBOOK';
   studentId: string;
   studentName: string;
   score: number;
@@ -532,6 +594,33 @@ export interface GradeRecord {
   letterGrade?: string;
   remarks?: string;
   recordedBy: string;
+  recordedByName?: string;
+  recordedByRole?: 'TEACHER' | 'ADMINISTRATOR';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ClassLeaderboardEntry {
+  id: string;
+  classId: string;
+  className?: string;
+  schoolId?: string;
+  orgDomain?: string;
+  allowedDomains?: string[];
+  invitedStudentIds?: string[];
+  studentId: string;
+  studentName: string;
+  gradeAveragePct: number;
+  gradedCount: number;
+  pendingMarksCount: number;
+  assignmentCompletionPct: number;
+  completedAssignmentsCount: number;
+  totalAssignmentsCount: number;
+  compositeScore: number;
+  classRank: number;
+  updatedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface AttendanceSession {
@@ -540,9 +629,44 @@ export interface AttendanceSession {
   className: string;
   teacherId: string;
   sessionDate: string;
-  qrToken: string;
+  qrToken?: string;
+  tokenHash?: string;
   expiresAt: string;
+  expiresAtTs?: unknown;
   status: 'OPEN' | 'CLOSED';
+  orgDomain?: string;
+  allowedDomains?: string[];
+  invitedStudentIds?: string[];
+}
+
+export interface AttendanceSessionSecret {
+  id: string;
+  sessionId: string;
+  classId: string;
+  teacherId: string;
+  qrToken: string;
+  tokenHash: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AttendanceCodeTicket {
+  id: string;
+  sessionId: string;
+  classId: string;
+  className: string;
+  teacherId: string;
+  sessionDate: string;
+  expiresAt: string;
+  expiresAtTs: unknown;
+  status: 'OPEN' | 'CLOSED';
+  active: boolean;
+  orgDomain?: string;
+  allowedDomains?: string[];
+  invitedStudentIds?: string[];
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface AttendanceRecord {
@@ -551,6 +675,8 @@ export interface AttendanceRecord {
   classId: string;
   className?: string;
   schoolId?: string;
+  orgDomain?: string;
+  submittedTokenHash?: string;
   studentId: string;
   studentName: string;
   status: 'PRESENT' | 'LATE' | 'ABSENT' | 'EXCUSED';

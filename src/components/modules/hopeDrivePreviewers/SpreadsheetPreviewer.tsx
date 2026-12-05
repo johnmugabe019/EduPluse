@@ -4,6 +4,7 @@ import {
   Download,
   FileSpreadsheet,
   Search,
+  X,
 } from 'lucide-react';
 import { ParsedWorkbookSheet } from '../../../lib/hopeDriveVault';
 import { DriveResource } from '../../../types/academic';
@@ -11,6 +12,25 @@ import { DriveResource } from '../../../types/academic';
 interface SpreadsheetPreviewerProps {
   resource: DriveResource;
   sheets: ParsedWorkbookSheet[];
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function renderHighlightedCell(cell: string, query: string) {
+  const q = query.trim();
+  if (!q || !cell) return cell;
+  const parts = cell.split(new RegExp(`(${escapeRegExp(q)})`, 'gi'));
+  return parts.map((part, idx) =>
+    part.toLowerCase() === q.toLowerCase() ? (
+      <mark key={idx} className="rounded bg-amber-200 px-0.5 text-slate-950 dark:bg-amber-400/80">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
 }
 
 export const SpreadsheetPreviewer: React.FC<SpreadsheetPreviewerProps> = ({
@@ -45,6 +65,37 @@ export const SpreadsheetPreviewer: React.FC<SpreadsheetPreviewerProps> = ({
     }
     return list;
   }, [currentSheet.rows, search, sortState]);
+
+  const numericSummaries = useMemo(() => {
+    return currentSheet.headers.map((_, colIdx) => {
+      let nonEmpty = 0;
+      const nums: number[] = [];
+      for (const row of processedRows) {
+        const raw = (row[colIdx] ?? '').trim();
+        if (!raw) continue;
+        nonEmpty += 1;
+        const cleaned = raw.replace(/[$€£¥%,\s]/g, '');
+        const parsed = Number(cleaned);
+        if (cleaned !== '' && Number.isFinite(parsed)) {
+          nums.push(parsed);
+        }
+      }
+      if (nums.length === 0 || nums.length < Math.ceil(nonEmpty * 0.6)) {
+        return null;
+      }
+      const sum = nums.reduce((acc, n) => acc + n, 0);
+      return {
+        count: nums.length,
+        sum,
+        avg: sum / nums.length,
+      };
+    });
+  }, [currentSheet.headers, processedRows]);
+
+  const hasAnyNumericSummary = useMemo(
+    () => numericSummaries.some(Boolean),
+    [numericSummaries]
+  );
 
   const handleToggleSort = (colIdx: number) => {
     setSortState((prev) => {
@@ -104,9 +155,19 @@ export const SpreadsheetPreviewer: React.FC<SpreadsheetPreviewerProps> = ({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter rows..."
-              className="h-7 w-40 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-6 pr-2 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:border-blue-600 focus:bg-white dark:focus:bg-slate-900"
+              placeholder="Filter & highlight..."
+              className="h-7 w-40 sm:w-44 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-6 pr-6 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:border-blue-600 focus:bg-white dark:focus:bg-slate-900"
             />
+            {search && (
+              <button
+                type="button"
+                aria-label="Clear filter"
+                onClick={() => setSearch('')}
+                className="absolute right-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
           </div>
           <span className="whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
             {processedRows.length} rows × {currentSheet.headers.length} cols
@@ -162,7 +223,7 @@ export const SpreadsheetPreviewer: React.FC<SpreadsheetPreviewerProps> = ({
                     colSpan={Math.max(1, currentSheet.headers.length + 1)}
                     className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400"
                   >
-                    No matching rows found in "{currentSheet.sheetName}".
+                    No matching rows found in &ldquo;{currentSheet.sheetName}&rdquo;.
                   </td>
                 </tr>
               ) : (
@@ -176,16 +237,46 @@ export const SpreadsheetPreviewer: React.FC<SpreadsheetPreviewerProps> = ({
                         key={cIdx}
                         className="max-w-[280px] border-r border-slate-100 dark:border-slate-800 px-3 py-2 text-slate-700 dark:text-slate-200 last:border-r-0 [overflow-wrap:break-word]"
                       >
-                        {row[cIdx] ?? ''}
+                        {renderHighlightedCell(row[cIdx] ?? '', search)}
                       </td>
                     ))}
                   </tr>
                 ))
               )}
             </tbody>
+            {hasAnyNumericSummary && processedRows.length > 0 && (
+              <tfoot className="border-t-2 border-slate-200 bg-slate-50/95 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-800/80">
+                <tr>
+                  <td className="border-r border-slate-200 px-2.5 py-2 text-center font-bold text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                    Σ
+                  </td>
+                  {numericSummaries.map((stat, idx) => (
+                    <td
+                      key={idx}
+                      className="border-r border-slate-200 px-3 py-2 text-slate-700 last:border-r-0 tabular-nums dark:border-slate-700 dark:text-slate-200"
+                    >
+                      {stat ? (
+                        <div className="space-y-0.5">
+                          <div>
+                            <span className="text-slate-400">Sum:</span>{' '}
+                            <strong>{stat.sum.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong>
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Avg {stat.avg.toLocaleString(undefined, { maximumFractionDigits: 2 })} · n={stat.count}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-[10px] text-slate-400">—</span>
+                      )}
+                    </td>
+                  ))}
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </div>
     </div>
   );
 };
+

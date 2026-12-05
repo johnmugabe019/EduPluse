@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import dns from 'dns';
 import fs from 'fs';
@@ -11,7 +11,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const SCHOOL_DOMAIN = 'edupulse.edu';
 
 // Load Firebase client config to validate ID tokens & read authoritative user status via Firestore REST
@@ -155,9 +155,20 @@ function safeParseJson<T>(raw: string | undefined, fallback: T): T {
   } catch {
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const firstBracket = cleaned.indexOf('[');
+    const lastBracket = cleaned.lastIndexOf(']');
+    const hasObj = firstBrace !== -1 && lastBrace > firstBrace;
+    const hasArr = firstBracket !== -1 && lastBracket > firstBracket;
+    if (hasObj && (!hasArr || firstBrace < firstBracket)) {
       try {
         return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // try array slice below if present
+      }
+    }
+    if (hasArr) {
+      try {
+        return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1)) as T;
       } catch {
         return fallback;
       }
@@ -183,12 +194,15 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Gemini A
   }
 }
 
+const FAST_FLASH_LITE_MODEL = 'gemini-3.1-flash-lite';
+const DEEP_FLASH_MODEL = 'gemini-4-hydrogen';
+
 async function generateWithRetry<T>(
   fn: () => Promise<T>,
   options?: { retries?: number; timeoutMs?: number; label?: string }
 ): Promise<T> {
   const retries = options?.retries ?? 1;
-  const timeoutMs = options?.timeoutMs ?? 20_000;
+  const timeoutMs = options?.timeoutMs ?? 22_000;
   const label = options?.label ?? 'Gemini AI';
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -203,12 +217,33 @@ async function generateWithRetry<T>(
       if (!retryable || attempt === retries) {
         throw err;
       }
-      const jitter = Math.floor(Math.random() * 150);
-      const backoffMs = 300 + jitter;
+      const jitter = Math.floor(Math.random() * 80);
+      const backoffMs = 120 + jitter;
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
   throw lastErr;
+}
+
+function wrapLinearPcmAsWav(pcmBase64: string, sampleRate = 24000, numChannels = 1, bitsPerSample = 16): string {
+  const pcmBuffer = Buffer.from(pcmBase64, 'base64');
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const wavHeader = Buffer.alloc(44);
+  wavHeader.write('RIFF', 0);
+  wavHeader.writeUInt32LE(36 + pcmBuffer.length, 4);
+  wavHeader.write('WAVE', 8);
+  wavHeader.write('fmt ', 12);
+  wavHeader.writeUInt32LE(16, 16);
+  wavHeader.writeUInt16LE(1, 20); // PCM format
+  wavHeader.writeUInt16LE(numChannels, 22);
+  wavHeader.writeUInt32LE(sampleRate, 24);
+  wavHeader.writeUInt32LE(byteRate, 28);
+  wavHeader.writeUInt16LE(blockAlign, 32);
+  wavHeader.writeUInt16LE(bitsPerSample, 34);
+  wavHeader.write('data', 36);
+  wavHeader.writeUInt32LE(pcmBuffer.length, 40);
+  return Buffer.concat([wavHeader, pcmBuffer]).toString('base64');
 }
 
 const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -224,12 +259,23 @@ function extractImageInlinePart(dataUrl: unknown): { inlineData: { mimeType: str
   return { inlineData: { mimeType, data: match[2] } };
 }
 
-// Dynamic sliding-window in-memory rate limiter (respects per-email AI privilege maxRequestsPerMinute)
+// Dual sliding-window rate limiter (per-user UID + per-client IP)
 const rateBucket = new Map<string, number[]>();
+const ipRateBucket = new Map<string, number[]>();
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim().slice(0, 64);
+  }
+  return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
 function checkRateLimit(uid: string, maxPerMinute = 30): boolean {
   if (maxPerMinute <= 0) return false;
   const now = Date.now();
   const windowStart = now - 60_000;
+  if (rateBucket.size > 2000) rateBucket.clear();
   const stamps = (rateBucket.get(uid) || []).filter((t) => t > windowStart);
   if (stamps.length >= maxPerMinute) {
     return false;
@@ -239,14 +285,92 @@ function checkRateLimit(uid: string, maxPerMinute = 30): boolean {
   return true;
 }
 
-function resolveThinkingLevel(user: VerifiedUser, fallback: ThinkingLevel = ThinkingLevel.MEDIUM): ThinkingLevel {
-  // Respect explicit per-email admin AI privilege overrides; otherwise use the endpoint's tuned tier for speed & quality
+function checkIpRateLimit(req: Request, maxPerMinute = 120): boolean {
+  if (maxPerMinute <= 0) return false;
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  if (ipRateBucket.size > 2500) ipRateBucket.clear();
+  const stamps = (ipRateBucket.get(ip) || []).filter((t) => t > windowStart);
+  if (stamps.length >= maxPerMinute) {
+    return false;
+  }
+  stamps.push(now);
+  ipRateBucket.set(ip, stamps);
+  return true;
+}
+
+// Bounded in-memory LRU TTL AI Response Cache
+interface CachedAiResponse {
+  expiresAt: number;
+  payload: Record<string, unknown>;
+}
+const aiResponseCache = new Map<string, CachedAiResponse>();
+const AI_CACHE_MAX_ENTRIES = 400;
+const AI_CACHE_DEFAULT_TTL_MS = 5 * 60 * 1000;
+
+function buildAiCacheKey(route: string, user: VerifiedUser, body: unknown): string {
+  const raw = JSON.stringify({
+    route,
+    role: user.role,
+    orgDomain: user.orgDomain,
+    thinking: user.aiPrivilege.hasExplicitThinkingTier ? user.aiPrivilege.thinkingTier : 'AUTO',
+    mandate: user.campusAiDirectives || '',
+    body: body ?? {},
+  });
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function getCachedAiResponse(key: string): Record<string, unknown> | null {
+  const hit = aiResponseCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    aiResponseCache.delete(key);
+    return null;
+  }
+  aiResponseCache.delete(key);
+  aiResponseCache.set(key, hit);
+  return hit.payload;
+}
+
+function setCachedAiResponse(
+  key: string,
+  payload: Record<string, unknown>,
+  ttlMs = AI_CACHE_DEFAULT_TTL_MS
+): void {
+  try {
+    if (JSON.stringify(payload).length > 120_000) return;
+  } catch {
+    return;
+  }
+  if (aiResponseCache.size >= AI_CACHE_MAX_ENTRIES) {
+    const oldestKey = aiResponseCache.keys().next().value;
+    if (oldestKey) aiResponseCache.delete(oldestKey);
+  }
+  aiResponseCache.set(key, { expiresAt: Date.now() + ttlMs, payload });
+}
+
+function resolveThinkingLevel(user: VerifiedUser, fallback: ThinkingLevel = ThinkingLevel.LOW): ThinkingLevel {
+  // Respect explicit per-email admin AI privilege overrides; note gemini-4-hydrogen accepts LOW/MEDIUM/HIGH only
   if (user.aiPrivilege.hasExplicitThinkingTier) {
     if (user.aiPrivilege.thinkingTier === 'HIGH') return ThinkingLevel.HIGH;
     if (user.aiPrivilege.thinkingTier === 'LOW') return ThinkingLevel.LOW;
     if (user.aiPrivilege.thinkingTier === 'MEDIUM') return ThinkingLevel.MEDIUM;
   }
   return fallback;
+}
+
+function selectFastOrDeepModel(
+  user: VerifiedUser,
+  preferFastLite: boolean
+): { model: string; thinkingLevel: ThinkingLevel } {
+  if (preferFastLite && (!user.aiPrivilege.hasExplicitThinkingTier || user.aiPrivilege.thinkingTier === 'LOW')) {
+    return { model: FAST_FLASH_LITE_MODEL, thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  return {
+    model: DEEP_FLASH_MODEL,
+    thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW),
+  };
 }
 
 interface CachedTokenAccount {
@@ -273,6 +397,12 @@ const PROFILE_CACHE_TTL_MS = 15_000;
 
 async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
+    if (!checkIpRateLimit(req, 120)) {
+      return res.status(429).json({
+        error: 'Too many requests from your network address. Please wait a minute and retry.',
+        code: 'IP_RATE_LIMITED',
+      });
+    }
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
@@ -290,17 +420,26 @@ async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFu
     if (cachedToken && cachedToken.expiresAt > now) {
       account = cachedToken.account;
     } else {
-      const verifyRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken: token }),
-          signal: AbortSignal.timeout(8000),
+      let verifyRes: globalThis.Response | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          verifyRes = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken: token }),
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+          if (verifyRes.ok || verifyRes.status < 500) break;
+        } catch {
+          if (attempt === 1) verifyRes = null;
         }
-      );
+        await new Promise((r) => setTimeout(r, 200));
+      }
 
-      if (!verifyRes.ok) {
+      if (!verifyRes || !verifyRes.ok) {
         tokenVerifyCache.delete(tokenHash);
         return res.status(401).json({ error: 'Invalid or expired school session. Please sign in again.' });
       }
@@ -356,8 +495,9 @@ async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFu
       const authHeaders = { Authorization: `Bearer ${token}` };
 
       // Fetch user profile, per-email AI privilege rule, and campus governance directives in parallel
-      const [profileRes, privSettled, govSettled] = await Promise.all([
-        fetch(`${baseFirestoreUrl}/users/${encodeURIComponent(account.localId)}`, {
+      const profileUrl = `${baseFirestoreUrl}/users/${encodeURIComponent(account.localId)}`;
+      const [initialProfileRes, privSettled, govSettled] = await Promise.all([
+        fetch(profileUrl, {
           headers: authHeaders,
           signal: AbortSignal.timeout(8000),
         }),
@@ -371,6 +511,15 @@ async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFu
         }).catch(() => null),
       ]);
 
+      let profileRes = initialProfileRes;
+      if (!profileRes.ok && profileRes.status !== 404) {
+        await new Promise((r) => setTimeout(r, 300));
+        profileRes = await fetch(profileUrl, {
+          headers: authHeaders,
+          signal: AbortSignal.timeout(8000),
+        });
+      }
+
       let profileDoc: {
         fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
       } = {};
@@ -379,8 +528,9 @@ async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFu
           fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
         };
       } else if (profileRes.status !== 404) {
+        schoolContextCache.delete(account.localId);
         return res.status(403).json({
-          error: 'Account profile not initialized or inaccessible. Please refresh your portal session before using AI.',
+          error: 'Account profile could not be read yet. Please wait a second and retry or refresh your portal session.',
         });
       }
 
@@ -522,33 +672,42 @@ async function requireSchoolAuth(req: AuthedRequest, res: Response, next: NextFu
         campusAiDirectives,
         aiPrivilege,
       };
-      if (schoolContextCache.size > 500) schoolContextCache.clear();
-      schoolContextCache.set(account.localId, { expiresAt: now + PROFILE_CACHE_TTL_MS, verifiedUser });
+      // Only cache active, school-verified, non-blocked contexts so school-link upgrades take effect immediately
+      if (schoolAccountVerified && status === 'ACTIVE' && allowAiStudio && aiPrivilege.priorityTier !== 'BLOCKED') {
+        if (schoolContextCache.size > 500) schoolContextCache.clear();
+        schoolContextCache.set(account.localId, { expiresAt: now + PROFILE_CACHE_TTL_MS, verifiedUser });
+      } else {
+        schoolContextCache.delete(account.localId);
+      }
     }
 
     if (!verifiedUser.schoolAccountVerified) {
+      schoolContextCache.delete(verifiedUser.uid);
       return res.status(403).json({
         error: 'Link and verify your school account before using EduPulse AI features.',
       });
     }
 
-      if (verifiedUser.status !== 'ACTIVE') {
-        return res.status(403).json({
-          error: `AI Access Blocked: Your account status is ${verifiedUser.status}. Only ACTIVE EduPulse accounts may run Gemini AI workflows.`,
-        });
-      }
+    if (verifiedUser.status !== 'ACTIVE') {
+      schoolContextCache.delete(verifiedUser.uid);
+      return res.status(403).json({
+        error: `AI Access Blocked: Your account status is ${verifiedUser.status}. Only ACTIVE EduPulse accounts may run Gemini AI workflows.`,
+      });
+    }
 
-      if (!verifiedUser.allowAiStudio) {
-        return res.status(403).json({
-          error: 'School Policy Restriction: Gemini AI Studio is disabled by your partner school administrator policy.',
-        });
-      }
+    if (!verifiedUser.allowAiStudio) {
+      schoolContextCache.delete(verifiedUser.uid);
+      return res.status(403).json({
+        error: 'School Policy Restriction: Gemini AI Studio is disabled by your partner school administrator policy.',
+      });
+    }
 
-      if (verifiedUser.aiPrivilege.priorityTier === 'BLOCKED') {
-        return res.status(403).json({
-          error: `AI Studio Access Restricted: An administrator set ${normalizedEmail} to BLOCKED priority tier.`,
-        });
-      }
+    if (verifiedUser.aiPrivilege.priorityTier === 'BLOCKED') {
+      schoolContextCache.delete(verifiedUser.uid);
+      return res.status(403).json({
+        error: `AI Studio Access Restricted: An administrator set ${normalizedEmail} to BLOCKED priority tier.`,
+      });
+    }
 
     if (!checkRateLimit(verifiedUser.uid, verifiedUser.aiPrivilege.maxRequestsPerMinute)) {
       return res.status(429).json({
@@ -600,7 +759,37 @@ function formatMandateBlock(user: VerifiedUser, customDirectives?: unknown): str
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  // Normalize accidental trailing slashes on API endpoints (e.g. /api/ai/tutor/ -> /api/ai/tutor)
+  app.use((req, _res, next) => {
+    if (req.url.startsWith('/api/') && req.path.length > 5 && req.path.endsWith('/')) {
+      const queryIdx = req.url.indexOf('?');
+      const trimmedPath = req.path.slice(0, -1);
+      req.url = queryIdx >= 0 ? `${trimmedPath}${req.url.slice(queryIdx)}` : trimmedPath;
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '18mb' }));
+
+  // Convert body-parser errors (e.g. oversized payload or malformed JSON) into JSON instead of Express HTML error pages
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (err && req.path.startsWith('/api/')) {
+      const status =
+        typeof (err as { status?: number }).status === 'number'
+          ? (err as { status: number }).status
+          : (err as { type?: string }).type === 'entity.too.large'
+          ? 413
+          : 400;
+      const message =
+        status === 413
+          ? 'Attached document or image snapshot is too large for one AI request. Please crop or shorten your attachment.'
+          : err instanceof Error
+          ? err.message
+          : 'Malformed JSON request payload.';
+      return res.status(status).json({ error: message, code: 'INVALID_REQUEST_PAYLOAD' });
+    }
+    return next(err);
+  });
 
   // Baseline security headers (iframe-compatible for AI Studio preview) & favicon revalidation
   app.use((req, res, next) => {
@@ -609,6 +798,9 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'geolocation=(self)');
     if (req.path.startsWith('/favicon') || req.path.startsWith('/manifest')) {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
     }
     next();
   });
@@ -652,13 +844,24 @@ async function startServer() {
       },
       scopeTiers: {
         tier1Core: [
+          'drive',
           'drive.file',
+          'drive.readonly',
           'drive.metadata.readonly',
           'calendar.events',
           'documents',
+          'spreadsheets',
+          'spreadsheets.readonly',
+          'presentations',
+          'presentations.readonly',
+          'meetings.space.created',
+          'meetings.space.readonly',
+          'meetings.space.settings',
           'forms.body',
           'forms.responses.readonly',
           'tasks',
+          'contacts.readonly',
+          'directory.readonly',
           'classroom.courses.readonly',
           'classroom.coursework.students',
           'classroom.announcements',
@@ -671,9 +874,48 @@ async function startServer() {
           'chat.spaces.readonly',
           'chat.messages.readonly',
           'chat.messages.create',
+          'contacts',
         ],
       },
     });
+  });
+
+  // Invalidate server school-verification cache right after linking a school or role update
+  app.post('/api/ai/refresh-context', async (req: Request, res: Response) => {
+    try {
+      if (!checkIpRateLimit(req, 60)) {
+        return res.status(429).json({ error: 'Rate limit exceeded. Wait a moment before refreshing context.' });
+      }
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token || !firebaseApiKey) {
+        return res.status(401).json({ ok: false, cleared: false, error: 'Authentication token required.' });
+      }
+      const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+      const cached = tokenVerifyCache.get(tokenHash);
+      tokenVerifyCache.delete(tokenHash);
+      if (cached?.account?.localId) {
+        schoolContextCache.delete(cached.account.localId);
+      } else {
+        const lookupRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseApiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: token }),
+            signal: AbortSignal.timeout(5000),
+          }
+        ).catch(() => null);
+        if (lookupRes?.ok) {
+          const payload = (await lookupRes.json()) as { users?: Array<{ localId?: string }> };
+          const uid = payload.users?.[0]?.localId;
+          if (uid) schoolContextCache.delete(uid);
+        }
+      }
+      return res.json({ ok: true, cleared: true });
+    } catch {
+      return res.json({ ok: true, cleared: false });
+    }
   });
 
   // Live Google OAuth & Platform Readiness Compliance Verifier
@@ -767,6 +1009,51 @@ async function startServer() {
   app.get('/api/ai/my-privileges', requireSchoolAuth, (req: AuthedRequest, res: Response) => {
     const user = req.verifiedUser!;
     return res.json({ privilege: user.aiPrivilege });
+  });
+
+  // Live Gemini AI model roundtrip diagnostics
+  app.get('/api/ai/diagnostics', requireSchoolAuth, async (req: AuthedRequest, res: Response) => {
+    const user = req.verifiedUser!;
+    const ai = getAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Gemini AI key is missing on the server (GEMINI_API_KEY not configured).',
+      });
+    }
+    const startedAt = Date.now();
+    try {
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: FAST_FLASH_LITE_MODEL,
+            contents: 'Reply with OK.',
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          }),
+        { retries: 0, timeoutMs: 10_000, label: 'Gemini AI Diagnostics' }
+      );
+      const latencyMs = Date.now() - startedAt;
+      const sample = (resp.text || '').trim().slice(0, 40);
+      return res.json({
+        ok: true,
+        model: FAST_FLASH_LITE_MODEL,
+        latencyMs,
+        sample: sample || 'OK',
+        priorityTier: user.aiPrivilege.priorityTier,
+        thinkingTier: user.aiPrivilege.thinkingTier,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Gemini AI probe failed.';
+      return res.status(502).json({
+        ok: false,
+        model: FAST_FLASH_LITE_MODEL,
+        latencyMs: Date.now() - startedAt,
+        error: message,
+      });
+    }
   });
 
   // Public Sanitized Campus Directory for Pre-Login Selector & Microsoft Entra Allowlist Verification
@@ -889,7 +1176,12 @@ async function startServer() {
     requireSchoolAuth,
     requireRole('ADMINISTRATOR'),
     (req: AuthedRequest, res: Response) => {
-      const list = Array.isArray(req.body?.campuses) ? req.body.campuses.slice(0, 120) : [];
+      const rawList = Array.isArray(req.body?.campuses)
+        ? req.body.campuses
+        : Array.isArray(req.body?.schools)
+        ? req.body.schools
+        : [];
+      const list = rawList.slice(0, 120);
       let updated = 0;
       for (const raw of list) {
         if (!raw || typeof raw !== 'object' || !raw.id || !raw.name) continue;
@@ -945,6 +1237,9 @@ async function startServer() {
   // Verified Per-Campus Microsoft Entra Sign-In Lock Check
   app.post('/api/auth/verify-microsoft', async (req: Request, res: Response) => {
     try {
+      if (!checkIpRateLimit(req, 30)) {
+        return res.status(429).json({ error: 'Too many sign-in verification attempts. Please wait a minute.' });
+      }
       const authHeader = req.headers.authorization || '';
       const idToken = authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
@@ -1932,6 +2227,9 @@ async function startServer() {
   };
 
   app.get('/api/schools/search', async (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, 60)) {
+      return res.status(429).json({ error: 'School search rate limit exceeded. Wait a moment and retry.', results: [] });
+    }
     const q = String(req.query.q || '').trim();
     const areaInput = String(req.query.area || '').trim();
     const countryInput = String(req.query.country || '').trim();
@@ -1941,8 +2239,24 @@ async function startServer() {
     const pageSize = Math.min(100, Math.max(10, Number(req.query.pageSize) || 40));
     let latNum = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
     let lngNum = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+    const southNum = req.query.south !== undefined ? Number(req.query.south) : NaN;
+    const westNum = req.query.west !== undefined ? Number(req.query.west) : NaN;
+    const northNum = req.query.north !== undefined ? Number(req.query.north) : NaN;
+    const eastNum = req.query.east !== undefined ? Number(req.query.east) : NaN;
+    const hasViewportBbox =
+      Number.isFinite(southNum) &&
+      Number.isFinite(westNum) &&
+      Number.isFinite(northNum) &&
+      Number.isFinite(eastNum) &&
+      southNum < northNum &&
+      westNum < eastNum;
     const radiusNum = Math.min(50000, Math.max(1500, Number(req.query.radius) || 20000));
     let hasCoords = Number.isFinite(latNum) && Number.isFinite(lngNum);
+    if (!hasCoords && hasViewportBbox) {
+      latNum = (southNum + northNum) / 2;
+      lngNum = (westNum + eastNum) / 2;
+      hasCoords = true;
+    }
 
     if (q.length < 2 && areaInput.length < 2 && !hasCoords && !countryInput) {
       return res.json({ results: [], totalCount: 0, page: 1, pageSize, hasMore: false });
@@ -2093,6 +2407,16 @@ async function startServer() {
       }
     } else if (hasCoords) {
       areaCenter = { lat: latNum, lng: lngNum };
+      if (hasViewportBbox) {
+        const halfLatSpan = Math.min(0.4, Math.max(0.01, (northNum - southNum) / 2));
+        const halfLngSpan = Math.min(0.45, Math.max(0.01, (eastNum - westNum) / 2));
+        areaBbox = [
+          latNum - halfLatSpan,
+          lngNum - halfLngSpan,
+          latNum + halfLatSpan,
+          lngNum + halfLngSpan,
+        ];
+      }
     }
 
     const mapsKey = getMapsApiKey();
@@ -2271,12 +2595,19 @@ async function startServer() {
         if (countryCode) body.regionCode = countryCode;
         if (typeFilter === 'university') body.includedType = 'university';
         if (hasCoords) {
-          body.locationBias = {
-            circle: {
-              center: { latitude: latNum, longitude: lngNum },
-              radius: radiusNum,
-            },
-          };
+          body.locationBias = areaBbox
+            ? {
+                rectangle: {
+                  low: { latitude: areaBbox[0], longitude: areaBbox[1] },
+                  high: { latitude: areaBbox[2], longitude: areaBbox[3] },
+                },
+              }
+            : {
+                circle: {
+                  center: { latitude: latNum, longitude: lngNum },
+                  radius: radiusNum,
+                },
+              };
         }
 
         return fetch('https://places.googleapis.com/v1/places:searchText', {
@@ -2340,7 +2671,7 @@ async function startServer() {
           }
         }
 
-        if (q.length >= 2 || areaInput.length >= 2) {
+        if (q.length >= 2 || areaInput.length >= 2 || (hasCoords && collected.length < 15)) {
           let activeMask = enterpriseMask;
           let firstRes = await runSearchTextPage(activeMask);
           if (firstRes.status === 403) {
@@ -3354,6 +3685,9 @@ async function startServer() {
   };
 
   app.get('/api/schools/logo', async (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, 60)) {
+      return res.status(429).json({ error: 'Too many logo requests from this IP. Try again shortly.' });
+    }
     const rawDomain = String(req.query.domain || '')
       .trim()
       .toLowerCase()
@@ -3767,16 +4101,29 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
         .join('\n\n');
 
       const imagePart = extractImageInlinePart(imageDataUrl);
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: imagePart ? [{ text: fullPrompt }, imagePart] : fullPrompt,
-          config: {
-            systemInstruction,
-            ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-          },
-        })
+      const preferFastLite = !useSearch && (mode === 'summarize' || mode === 'revision_notes' || mode === 'explain');
+      const { model: chosenModel, thinkingLevel: chosenThinking } = selectFastOrDeepModel(user, preferFastLite);
+
+      const cacheKey = !imagePart && !useSearch ? buildAiCacheKey('/api/ai/tutor', user, req.body) : '';
+      if (cacheKey) {
+        const cachedPayload = getCachedAiResponse(cacheKey);
+        if (cachedPayload) {
+          return res.json({ ...cachedPayload, cached: true });
+        }
+      }
+
+      const response = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: chosenModel,
+            contents: imagePart ? [{ text: fullPrompt }, imagePart] : fullPrompt,
+            config: {
+              systemInstruction,
+              ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
+              thinkingConfig: { thinkingLevel: chosenThinking },
+            },
+          }),
+        { timeoutMs: preferFastLite ? 14_000 : 20_000 }
       );
 
       const groundingChunks = (
@@ -3792,11 +4139,13 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
         .filter((c) => c.uri.startsWith('https://') || c.uri.startsWith('http://'))
         .slice(0, 6);
 
-      return res.json({
+      const resultPayload = {
         reply: response.text || 'I could not generate a response. Please try rephrasing your question.',
         citations,
         appliedProfile: { role: user.role, status: user.status, className: user.className, department: user.department },
-      });
+      };
+      if (cacheKey) setCachedAiResponse(cacheKey, resultPayload);
+      return res.json(resultPayload);
     } catch (err: unknown) {
       console.error('AI Tutor error:', err);
       const message = err instanceof Error ? err.message : 'AI Tutor request failed.';
@@ -3868,6 +4217,12 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
         .join('\n\n');
 
       const imagePart = extractImageInlinePart(imageDataUrl);
+      const preferFastStream = !useSearch && (mode === 'explain' || mode === 'summarize' || mode === 'revision_notes');
+      const { model: streamModel, thinkingLevel: streamThinking } = selectFastOrDeepModel(user, preferFastStream);
+      const streamCacheKey =
+        !imagePart && !useSearch && (!Array.isArray(history) || history.length <= 1)
+          ? buildAiCacheKey('/api/ai/tutor-stream', user, { prompt, subject, level, mode, materialContext })
+          : '';
 
       res.status(200);
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -3876,22 +4231,34 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
       res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
 
+      if (streamCacheKey) {
+        const cachedStream = getCachedAiResponse(streamCacheKey) as { text?: string } | null;
+        if (cachedStream?.text) {
+          res.write(`data: ${JSON.stringify({ type: 'delta', text: cachedStream.text })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'done', cached: true })}\n\n`);
+          res.end();
+          return;
+        }
+      }
+
       const stream = await ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
+        model: streamModel,
         contents: imagePart ? [{ text: fullPrompt }, imagePart] : fullPrompt,
         config: {
           systemInstruction,
           ...(useSearch ? { tools: [{ googleSearch: {} }] } : {}),
-          thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
+          thinkingConfig: { thinkingLevel: streamThinking },
         },
       });
 
       const citationMap = new Map<string, { title: string; uri: string }>();
+      let accumulatedText = '';
 
       for await (const chunk of stream) {
         if (clientClosed) break;
         const deltaText = chunk.text || '';
         if (deltaText) {
+          accumulatedText += deltaText;
           res.write(`data: ${JSON.stringify({ type: 'delta', text: deltaText })}\n\n`);
         }
         const chunks = (
@@ -3913,6 +4280,9 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
       }
 
       if (!clientClosed) {
+        if (streamCacheKey && accumulatedText.trim()) {
+          setCachedAiResponse(streamCacheKey, { text: accumulatedText });
+        }
         const citations = Array.from(citationMap.values()).slice(0, 6);
         if (citations.length > 0) {
           res.write(`data: ${JSON.stringify({ type: 'citations', citations })}\n\n`);
@@ -3984,9 +4354,19 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
         if (!audioPart?.data) {
           return res.status(502).json({ error: 'Voice synthesis returned empty audio.' });
         }
+        const rawTtsMime = String(audioPart.mimeType || 'audio/wav');
+        const lowerTtsMime = rawTtsMime.toLowerCase();
+        if (lowerTtsMime.includes('audio/l16') || lowerTtsMime.includes('audio/pcm') || !lowerTtsMime.includes('/')) {
+          const rateMatch = /rate=(\d+)/i.exec(rawTtsMime);
+          const sampleRate = rateMatch ? Math.max(8000, Math.min(96000, Number(rateMatch[1]))) : 24000;
+          return res.json({
+            audioBase64: wrapLinearPcmAsWav(audioPart.data, sampleRate),
+            mimeType: 'audio/wav',
+          });
+        }
         return res.json({
           audioBase64: audioPart.data,
-          mimeType: audioPart.mimeType || 'audio/wav',
+          mimeType: rawTtsMime,
         });
       }
 
@@ -4001,6 +4381,8 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Format responses cleanly with clear he
           base64Data = match[2];
         }
       }
+      if (cleanMime === 'audio/x-m4a') cleanMime = 'audio/m4a';
+      if (cleanMime === 'video/mp4') cleanMime = 'audio/mp4';
 
       const allowedAudioMimes = new Set([
         'audio/webm',
@@ -4164,16 +4546,20 @@ ${mandateBlock ? `${mandateBlock}\n` : ''}Use clear typography, clean vector sha
         .filter(Boolean)
         .join('\n\n');
 
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: imagePart ? [{ text: studioPromptText }, imagePart] : studioPromptText,
-          config: {
-            systemInstruction: `You are EduPulse AI Studio serving partner schools in the EduPulse Inter-School Network. ${roleGuidance}
+      const studioIsConcise = outputLength === 'concise' && !customDirectives;
+      const studioModelPick = selectFastOrDeepModel(user, studioIsConcise);
+      const response = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: studioModelPick.model,
+            contents: imagePart ? [{ text: studioPromptText }, imagePart] : studioPromptText,
+            config: {
+              systemInstruction: `You are EduPulse AI Studio serving partner schools in the EduPulse Inter-School Network. ${roleGuidance}
 ${mandateBlock ? `${mandateBlock}\n` : ''}${lengthGuide} Output well-structured Markdown ready to export to Google Docs, save to EduPulse Drive, or distribute directly.`,
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.MEDIUM) },
-          },
-        })
+              thinkingConfig: { thinkingLevel: studioModelPick.thinkingLevel },
+            },
+          }),
+        { timeoutMs: studioIsConcise ? 15_000 : 22_000 }
       );
 
       return res.json({
@@ -4455,33 +4841,42 @@ Produce polished Markdown ready for review, EduPulse Drive publishing, or Google
           return res.status(400).json({ error: 'Enter brief points or flyer text for Notice Bot to process.' });
         }
 
+        const noticeCacheKey = buildAiCacheKey('/api/ai/notice-bot', user, req.body);
+        const cachedNotice = getCachedAiResponse(noticeCacheKey);
+        if (cachedNotice) {
+          return res.json({ ...cachedNotice, cached: true });
+        }
+        const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
         if (mode === 'parse_flyer') {
-          const response = await generateWithRetry(() =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: `Author: ${formatUserAiContext(user)}\nExtract structured EduPulse Inter-School calendar event fields from this flyer text:\n${rawInput.slice(0, 3000)}`,
-              config: {
-                systemInstruction:
-                  'Extract only facts explicitly stated in the text. Leave unclear fields as empty strings and list missing field names in missingFields. Use YYYY-MM-DD for date.',
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    date: { type: Type.STRING },
-                    time: { type: Type.STRING },
-                    location: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    missingFields: { type: Type.ARRAY, items: { type: Type.STRING } },
+          const response = await generateWithRetry(
+            () =>
+              ai.models.generateContent({
+                model: fastModel,
+                contents: `Author: ${formatUserAiContext(user)}\nExtract structured EduPulse Inter-School calendar event fields from this flyer text:\n${rawInput.slice(0, 3000)}`,
+                config: {
+                  systemInstruction:
+                    'Extract only facts explicitly stated in the text. Leave unclear fields as empty strings and list missing field names in missingFields. Use YYYY-MM-DD for date.',
+                  thinkingConfig: { thinkingLevel: fastThinking },
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      date: { type: Type.STRING },
+                      time: { type: Type.STRING },
+                      location: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                      description: { type: Type.STRING },
+                      missingFields: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    },
+                    required: ['title', 'date', 'time', 'location', 'category', 'description', 'missingFields'],
                   },
-                  required: ['title', 'date', 'time', 'location', 'category', 'description', 'missingFields'],
                 },
-              },
-            })
+              }),
+            { timeoutMs: 16_000 }
           );
-          return res.json({
+          const payloadOut = {
             eventDraft: safeParseJson(response.text, {
               title: '',
               date: '',
@@ -4491,7 +4886,9 @@ Produce polished Markdown ready for review, EduPulse Drive publishing, or Google
               description: rawInput.slice(0, 500),
               missingFields: ['title', 'date', 'location'],
             }),
-          });
+          };
+          setCachedAiResponse(noticeCacheKey, payloadOut);
+          return res.json(payloadOut);
         }
 
         const toneHint =
@@ -4499,34 +4896,38 @@ Produce polished Markdown ready for review, EduPulse Drive publishing, or Google
             ? 'Adopt official inter-school network leadership tone suitable for multi-campus notices.'
             : `Adopt clear faculty announcement tone${user.department ? ` representing ${user.department}` : ''}.`;
 
-        const response = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Draft a crisp, respectful EduPulse network notice.\nAuthor: ${formatUserAiContext(user)}\nAudience: ${String(audience)}\nPriority: ${String(priority)}\nKey points:\n${rawInput.slice(0, 2500)}`,
-            config: {
-              systemInstruction: `You are Notice Bot for EduPulse Inter-School Network. ${toneHint} Return a clear subject title and concise notice message suitable for SchoolConnect banners, notifications, and Gmail.`,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  message: { type: Type.STRING },
-                  suggestedPriority: { type: Type.STRING },
+        const response = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: fastModel,
+              contents: `Draft a crisp, respectful EduPulse network notice.\nAuthor: ${formatUserAiContext(user)}\nAudience: ${String(audience)}\nPriority: ${String(priority)}\nKey points:\n${rawInput.slice(0, 2500)}`,
+              config: {
+                systemInstruction: `You are Notice Bot for EduPulse Inter-School Network. ${toneHint} Return a clear subject title and concise notice message suitable for SchoolConnect banners, notifications, and Gmail.`,
+                thinkingConfig: { thinkingLevel: fastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    message: { type: Type.STRING },
+                    suggestedPriority: { type: Type.STRING },
+                  },
+                  required: ['title', 'message', 'suggestedPriority'],
                 },
-                required: ['title', 'message', 'suggestedPriority'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 16_000 }
         );
 
-        return res.json({
+        const payloadOut = {
           noticeDraft: safeParseJson(response.text, {
             title: 'EduPulse Network Notice',
             message: rawInput.slice(0, 1000),
             suggestedPriority: String(priority),
           }),
-        });
+        };
+        setCachedAiResponse(noticeCacheKey, payloadOut);
+        return res.json(payloadOut);
       } catch (err: unknown) {
         console.error('Notice Bot error:', err);
         const message = err instanceof Error ? err.message : 'Notice Bot request failed.';
@@ -4852,44 +5253,53 @@ Target Date: ${String(targetDate).slice(0, 20)}`,
         return res.status(400).json({ error: 'Enter a topic for your AI Study Coach.' });
       }
 
+      const coachCacheKey = buildAiCacheKey('/api/ai/student-coach', user, req.body);
+      const cachedCoach = getCachedAiResponse(coachCacheKey);
+      if (cachedCoach) {
+        return res.json({ ...cachedCoach, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
       if (mode === 'flashcards') {
         const cardCount = Math.max(3, Math.min(12, Number(count) || 6));
-        const response = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Student: ${formatUserAiContext(user)}
+        const response = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: fastModel,
+              contents: `Student: ${formatUserAiContext(user)}
 Subject: ${String(subject).slice(0, 60)}
 Topic: ${topic.slice(0, 200)}
 Count: ${cardCount} flashcards
 ${notes ? `Notes context:\n${String(notes).slice(0, 3000)}` : ''}`,
-            config: {
-              systemInstruction:
-                'Generate clear, accurate interactive study flashcards. Each card needs a concise question prompt, clear answer, and helpful study hint.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  deckTitle: { type: Type.STRING },
-                  cards: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        subject: { type: Type.STRING },
-                        question: { type: Type.STRING },
-                        answer: { type: Type.STRING },
-                        hint: { type: Type.STRING },
+              config: {
+                systemInstruction:
+                  'Generate clear, accurate interactive study flashcards. Each card needs a concise question prompt, clear answer, and helpful study hint.',
+                thinkingConfig: { thinkingLevel: fastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    deckTitle: { type: Type.STRING },
+                    cards: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          subject: { type: Type.STRING },
+                          question: { type: Type.STRING },
+                          answer: { type: Type.STRING },
+                          hint: { type: Type.STRING },
+                        },
+                        required: ['id', 'subject', 'question', 'answer', 'hint'],
                       },
-                      required: ['id', 'subject', 'question', 'answer', 'hint'],
                     },
                   },
+                  required: ['deckTitle', 'cards'],
                 },
-                required: ['deckTitle', 'cards'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 16_000 }
         );
 
         const parsed = safeParseJson<{
@@ -4908,37 +5318,41 @@ ${notes ? `Notes context:\n${String(notes).slice(0, 3000)}` : ''}`,
             hint: String(c.hint || 'Recall the core principle step-by-step.').trim(),
           }));
 
-        return res.json({
+        const payloadOut = {
           deckTitle: parsed.deckTitle || `${topic} — AI Flashcards`,
           cards,
-        });
+        };
+        setCachedAiResponse(coachCacheKey, payloadOut);
+        return res.json(payloadOut);
       }
 
       // Personalized study coach mode
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Student: ${formatUserAiContext(user)}
+      const response = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `Student: ${formatUserAiContext(user)}
 Subject: ${String(subject).slice(0, 60)}
 Focus Goal: ${topic.slice(0, 240)}
 Study Context / Weak Spots: ${String(notes || 'Prepare for upcoming quiz and build steady daily focus').slice(0, 2500)}`,
-          config: {
-            systemInstruction:
-              'You are a supportive academic study coach for EduPulse students. Provide a realistic Pomodoro pacing plan, concrete self-test checkpoints, and encouragement without doing graded work for the student.',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                coachSummary: { type: Type.STRING },
-                recommendedMinutesPerDay: { type: Type.NUMBER },
-                actionSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
-                selfCheckQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            config: {
+              systemInstruction:
+                'You are a supportive academic study coach for EduPulse students. Provide a realistic Pomodoro pacing plan, concrete self-test checkpoints, and encouragement without doing graded work for the student.',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  coachSummary: { type: Type.STRING },
+                  recommendedMinutesPerDay: { type: Type.NUMBER },
+                  actionSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  selfCheckQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['coachSummary', 'recommendedMinutesPerDay', 'actionSteps', 'selfCheckQuestions'],
               },
-              required: ['coachSummary', 'recommendedMinutesPerDay', 'actionSteps', 'selfCheckQuestions'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -4948,14 +5362,16 @@ Study Context / Weak Spots: ${String(notes || 'Prepare for upcoming quiz and bui
         selfCheckQuestions?: string[];
       }>(response.text, {});
 
-      return res.json({
+      const payloadOut = {
         coaching: {
           coachSummary: parsed.coachSummary || `Focused 30-minute daily revision cycle for ${topic}.`,
           recommendedMinutesPerDay: Math.max(15, Math.min(180, Number(parsed.recommendedMinutesPerDay) || 35)),
           actionSteps: Array.isArray(parsed.actionSteps) ? parsed.actionSteps.slice(0, 6) : [],
           selfCheckQuestions: Array.isArray(parsed.selfCheckQuestions) ? parsed.selfCheckQuestions.slice(0, 4) : [],
         },
-      });
+      };
+      setCachedAiResponse(coachCacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Student coach error:', err);
       const message = err instanceof Error ? err.message : 'Student AI Coach failed.';
@@ -5283,10 +5699,18 @@ Configured Per-Email AI Privilege Overrides: ${Number(privilegeCount) || 0}`,
         question = '',
       } = req.body ?? {};
 
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `User: ${formatUserAiContext(user)}
+      const cacheKey = buildAiCacheKey('/api/ai/policy-assist', user, req.body);
+      const cachedPayload = getCachedAiResponse(cacheKey);
+      if (cachedPayload) {
+        return res.json({ ...cachedPayload, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
+      const response = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `User: ${formatUserAiContext(user)}
 Institution: ${String(schoolName).slice(0, 120)}
 Privacy Framework: ${String(privacyFramework).slice(0, 60)}
 AI Studio Allowed: ${Boolean(allowAiStudio)}
@@ -5296,22 +5720,23 @@ Guardian Consent Required: ${Boolean(guardianConsentRequired)}
 Policy Text: ${String(policySummary).slice(0, 2000)}
 Target Language: ${String(targetLanguage).slice(0, 40)}
 Question: ${String(question || 'Summarize what students and staff can and cannot do under this school policy.').slice(0, 600)}`,
-          config: {
-            systemInstruction:
-              'Translate and explain school privacy, AI, and messaging rules clearly in the requested target language for students, parents, and faculty.',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                translatedSummary: { type: Type.STRING },
-                keyRules: { type: Type.ARRAY, items: { type: Type.STRING } },
-                answer: { type: Type.STRING },
+            config: {
+              systemInstruction:
+                'Translate and explain school privacy, AI, and messaging rules clearly in the requested target language for students, parents, and faculty.',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  translatedSummary: { type: Type.STRING },
+                  keyRules: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  answer: { type: Type.STRING },
+                },
+                required: ['translatedSummary', 'keyRules', 'answer'],
               },
-              required: ['translatedSummary', 'keyRules', 'answer'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -5320,13 +5745,15 @@ Question: ${String(question || 'Summarize what students and staff can and cannot
         answer?: string;
       }>(response.text, {});
 
-      return res.json({
+      const payloadOut = {
         assistance: {
           translatedSummary: parsed.translatedSummary || '',
           keyRules: Array.isArray(parsed.keyRules) ? parsed.keyRules.slice(0, 6) : [],
           answer: parsed.answer || '',
         },
-      });
+      };
+      setCachedAiResponse(cacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Policy assist AI error:', err);
       const message = err instanceof Error ? err.message : 'AI Policy Assistant failed.';
@@ -5386,73 +5813,92 @@ Question: ${String(question || 'Summarize what students and staff can and cannot
           }))
         : [];
 
+      const { model: hopeFastModel, thinkingLevel: hopeFastThinking } = selectFastOrDeepModel(user, true);
+
       if (action === 'semantic_search') {
-        const resp = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Natural-language query: "${String(query).slice(0, 300)}"
+        if (compactItems.length === 0) {
+          return res.json({ matches: [] });
+        }
+        const cacheKey = buildAiCacheKey('/api/ai/hope-drive:search', user, { query, compactItems });
+        const cachedPayload = getCachedAiResponse(cacheKey);
+        if (cachedPayload) {
+          return res.json({ ...cachedPayload, cached: true });
+        }
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: hopeFastModel,
+              contents: `Natural-language query: "${String(query).slice(0, 300)}"
 Hope Drive Catalog:
 ${JSON.stringify(compactItems)}`,
-            config: {
-              systemInstruction:
-                'Match the natural-language search query conceptually against the Hope Drive files (title, type, class, summary). Return only genuinely relevant matching IDs ordered best-first with a short reason per match.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  matches: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        reason: { type: Type.STRING },
+              config: {
+                systemInstruction:
+                  'Match the natural-language search query conceptually against the Hope Drive files (title, type, class, summary). Return only genuinely relevant matching IDs ordered best-first with a short reason per match.',
+                thinkingConfig: { thinkingLevel: hopeFastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    matches: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          reason: { type: Type.STRING },
+                        },
+                        required: ['id', 'reason'],
                       },
-                      required: ['id', 'reason'],
                     },
                   },
+                  required: ['matches'],
                 },
-                required: ['matches'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 14_000 }
         );
         const parsed = safeParseJson<{ matches?: Array<{ id: string; reason: string }> }>(resp.text, { matches: [] });
-        return res.json({ matches: Array.isArray(parsed.matches) ? parsed.matches.slice(0, 20) : [] });
+        const payloadOut = { matches: Array.isArray(parsed.matches) ? parsed.matches.slice(0, 20) : [] };
+        setCachedAiResponse(cacheKey, payloadOut);
+        return res.json(payloadOut);
       }
 
       if (action === 'smart_tidy') {
-        const resp = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Files to cluster cleanly into academic folders:\n${JSON.stringify(compactItems)}`,
-            config: {
-              systemInstruction:
-                'Group these campus files into 2 to 6 clean subject/topic folders. Use concise folder names, a subject tag, and list the matching item IDs.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  clusters: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        folderName: { type: Type.STRING },
-                        subject: { type: Type.STRING },
-                        reason: { type: Type.STRING },
-                        itemIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+        if (compactItems.length === 0) {
+          return res.json({ clusters: [] });
+        }
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: hopeFastModel,
+              contents: `Files to cluster cleanly into academic folders:\n${JSON.stringify(compactItems)}`,
+              config: {
+                systemInstruction:
+                  'Group these campus files into 2 to 6 clean subject/topic folders. Use concise folder names, a subject tag, and list the matching item IDs.',
+                thinkingConfig: { thinkingLevel: hopeFastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    clusters: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          folderName: { type: Type.STRING },
+                          subject: { type: Type.STRING },
+                          reason: { type: Type.STRING },
+                          itemIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                        required: ['folderName', 'subject', 'reason', 'itemIds'],
                       },
-                      required: ['folderName', 'subject', 'reason', 'itemIds'],
                     },
                   },
+                  required: ['clusters'],
                 },
-                required: ['clusters'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 14_000 }
         );
         const parsed = safeParseJson<{ clusters?: Array<{ folderName: string; subject: string; reason: string; itemIds: string[] }> }>(
           resp.text,
@@ -5462,36 +5908,41 @@ ${JSON.stringify(compactItems)}`,
       }
 
       if (action === 'batch_rename') {
-        const resp = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Suggest clean, descriptive academic titles for these Hope Drive items (especially cryptic names like IMG_..., scan..., untitled...):\n${JSON.stringify(compactItems)}`,
-            config: {
-              systemInstruction:
-                'Suggest clean descriptive titles preserving any file extension if present. Only include items whose title benefits from renaming.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  suggestions: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        currentTitle: { type: Type.STRING },
-                        suggestedTitle: { type: Type.STRING },
-                        reason: { type: Type.STRING },
+        if (compactItems.length === 0) {
+          return res.json({ suggestions: [] });
+        }
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: hopeFastModel,
+              contents: `Suggest clean, descriptive academic titles for these Hope Drive items (especially cryptic names like IMG_..., scan..., untitled...):\n${JSON.stringify(compactItems)}`,
+              config: {
+                systemInstruction:
+                  'Suggest clean descriptive titles preserving any file extension if present. Only include items whose title benefits from renaming.',
+                thinkingConfig: { thinkingLevel: hopeFastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    suggestions: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          currentTitle: { type: Type.STRING },
+                          suggestedTitle: { type: Type.STRING },
+                          reason: { type: Type.STRING },
+                        },
+                        required: ['id', 'currentTitle', 'suggestedTitle', 'reason'],
                       },
-                      required: ['id', 'currentTitle', 'suggestedTitle', 'reason'],
                     },
                   },
+                  required: ['suggestions'],
                 },
-                required: ['suggestions'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 14_000 }
         );
         const parsed = safeParseJson<{
           suggestions?: Array<{ id: string; currentTitle: string; suggestedTitle: string; reason: string }>;
@@ -5500,36 +5951,41 @@ ${JSON.stringify(compactItems)}`,
       }
 
       if (action === 'duplicate_scan') {
-        const resp = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: `Analyze these Hope Drive files for exact hash duplicates, near-duplicate titles/versions, or redundant study copies:\n${JSON.stringify(compactItems)}`,
-            config: {
-              systemInstruction:
-                'Identify groups of duplicate or near-duplicate files based on content hashes, filenames, sizes, and summaries.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  groups: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        label: { type: Type.STRING },
-                        reason: { type: Type.STRING },
-                        keepId: { type: Type.STRING },
-                        duplicateIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+        if (compactItems.length < 2) {
+          return res.json({ groups: [] });
+        }
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: hopeFastModel,
+              contents: `Analyze these Hope Drive files for exact hash duplicates, near-duplicate titles/versions, or redundant study copies:\n${JSON.stringify(compactItems)}`,
+              config: {
+                systemInstruction:
+                  'Identify groups of duplicate or near-duplicate files based on content hashes, filenames, sizes, and summaries. Every group must reference valid existing IDs and list at least one duplicateId distinct from keepId.',
+                thinkingConfig: { thinkingLevel: hopeFastThinking },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    groups: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          label: { type: Type.STRING },
+                          reason: { type: Type.STRING },
+                          keepId: { type: Type.STRING },
+                          duplicateIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                        required: ['label', 'reason', 'keepId', 'duplicateIds'],
                       },
-                      required: ['label', 'reason', 'keepId', 'duplicateIds'],
                     },
                   },
+                  required: ['groups'],
                 },
-                required: ['groups'],
               },
-            },
-          })
+            }),
+          { timeoutMs: 14_000 }
         );
         const parsed = safeParseJson<{
           groups?: Array<{ label: string; reason: string; keepId: string; duplicateIds: string[] }>;
@@ -5678,49 +6134,176 @@ ${instructions ? `Special Instructions: ${String(instructions).slice(0, 1000)}` 
       }
 
       // Default: summarize_qa (Document summary & multimodal Q&A chat for students & staff)
+      const qaCacheKey = !imageDataUrl
+        ? buildAiCacheKey('/api/ai/hope-drive:qa', user, { fileTitle, fileType, question, excerpt: String(fileContent || '').slice(0, 2000) })
+        : null;
+      if (qaCacheKey) {
+        const cachedQa = getCachedAiResponse(qaCacheKey);
+        if (cachedQa) {
+          return res.json({ ...cachedQa, cached: true });
+        }
+      }
       const qaPrompt = `User: ${formatUserAiContext(user)}
 File Title: ${String(fileTitle).slice(0, 160)} (${String(fileType).slice(0, 20)})
 File Content / Notes:
 ${String(fileContent || 'No inline text available; examine attached image or use file title and metadata carefully.').slice(0, 12000)}
 Question: ${String(question || 'Provide a clear bulleted summary, key concepts, and study takeaways from this file.').slice(0, 800)}`;
       const qaImagePart = extractImageInlinePart(imageDataUrl);
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: qaImagePart ? [{ text: qaPrompt }, qaImagePart] : qaPrompt,
-          config: {
-            systemInstruction:
-              'You are Hope AI, the built-in file reading copilot in Hope Drive. Ground every answer in the provided file text/image/metadata and state clearly if something is not shown in the excerpt.',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                answer: { type: Type.STRING },
-                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-                suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+      const qaModelChoice = { model: hopeFastModel, thinkingLevel: hopeFastThinking };
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: qaModelChoice.model,
+            contents: qaImagePart ? [{ text: qaPrompt }, qaImagePart] : qaPrompt,
+            config: {
+              systemInstruction:
+                'You are Hope AI, the built-in file reading copilot in Hope Drive. Ground every answer in the provided file text/image/metadata and state clearly if something is not shown in the excerpt.',
+              thinkingConfig: { thinkingLevel: qaModelChoice.thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  answer: { type: Type.STRING },
+                  keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  suggestedTags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['answer', 'keyPoints', 'suggestedTags'],
               },
-              required: ['answer', 'keyPoints', 'suggestedTags'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 14_000 }
       );
-      const parsed = safeParseJson<{ answer?: string; keyPoints?: string[]; suggestedTags?: string[] }>(
-        resp.text,
-        {}
-      );
-      return res.json({
+      const parsed = safeParseJson<{
+        answer?: string;
+        summary?: string;
+        keyPoints?: string[];
+        suggestedTags?: string[];
+      }>(resp.text, {});
+      const resolvedAnswer =
+        (parsed.answer || parsed.summary || (resp.text && !resp.text.trim().startsWith('{') ? resp.text.trim() : '') ||
+          `Completed Hope AI inspection for "${String(fileTitle || 'document').slice(0, 80)}".`).trim();
+      const qaPayloadOut = {
         reply: {
-          answer: parsed.answer || '',
+          answer: resolvedAnswer,
+          summary: (parsed.summary || resolvedAnswer).trim(),
           keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 6) : [],
           suggestedTags: Array.isArray(parsed.suggestedTags) ? parsed.suggestedTags.slice(0, 6) : [],
         },
-      });
+      };
+      if (qaCacheKey) setCachedAiResponse(qaCacheKey, qaPayloadOut);
+      return res.json(qaPayloadOut);
     } catch (err: unknown) {
       console.error('Hope Drive AI error:', err);
       return res.status(502).json({
         error: err instanceof Error ? err.message : 'Hope AI request failed.',
       });
+    }
+  });
+
+  // 10a-stream. Real-Time Streaming Hope Drive AI Reader Copilot (SSE)
+  app.post('/api/ai/hope-drive-stream', requireSchoolAuth, async (req: AuthedRequest, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Gemini AI is not configured on the server (GEMINI_API_KEY missing).',
+      });
+    }
+
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
+    try {
+      const user = req.verifiedUser!;
+      const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
+      if (!user.aiPrivilege.allowTutor && !(isStaff && user.aiPrivilege.allowTeacherAssistant)) {
+        return res.status(403).json({
+          error: 'Hope AI reading & search is disabled for your email in the Admin AI Privilege matrix.',
+        });
+      }
+
+      const {
+        question = '',
+        fileTitle = 'Document',
+        fileType = 'DOC',
+        fileContent = '',
+        imageDataUrl = '',
+      } = req.body ?? {};
+
+      const qaImagePart = extractImageInlinePart(imageDataUrl);
+      const { model: streamModel, thinkingLevel: streamThinking } = selectFastOrDeepModel(user, true);
+      const cacheKey = !qaImagePart
+        ? buildAiCacheKey('/api/ai/hope-drive-stream', user, {
+            fileTitle,
+            fileType,
+            question,
+            excerpt: String(fileContent || '').slice(0, 2000),
+          })
+        : '';
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      if (cacheKey) {
+        const cached = getCachedAiResponse(cacheKey) as { text?: string } | null;
+        if (cached?.text) {
+          res.write(`data: ${JSON.stringify({ type: 'delta', text: cached.text })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'done', cached: true })}\n\n`);
+          res.end();
+          return;
+        }
+      }
+
+      const qaPrompt = `User: ${formatUserAiContext(user)}
+File Title: ${String(fileTitle).slice(0, 160)} (${String(fileType).slice(0, 20)})
+File Content / Notes:
+${String(fileContent || 'No inline text available; inspect attached visual or file title/metadata carefully.').slice(0, 12000)}
+Question: ${String(question || 'Provide a clear bulleted summary, key concepts, and study takeaways from this file.').slice(0, 800)}`;
+
+      const stream = await ai.models.generateContentStream({
+        model: streamModel,
+        contents: qaImagePart ? [{ text: qaPrompt }, qaImagePart] : qaPrompt,
+        config: {
+          systemInstruction:
+            'You are Hope AI, the built-in file reading copilot in Hope Drive. Stream a crisp, well-structured response grounded in the file text or attached visual page. Use concise bullet points and clear key takeaways.',
+          thinkingConfig: { thinkingLevel: streamThinking },
+        },
+      });
+
+      let fullText = '';
+      for await (const chunk of stream) {
+        if (clientClosed) break;
+        const deltaText = chunk.text || '';
+        if (deltaText) {
+          fullText += deltaText;
+          res.write(`data: ${JSON.stringify({ type: 'delta', text: deltaText })}\n\n`);
+        }
+      }
+
+      if (!clientClosed) {
+        if (cacheKey && fullText.trim()) {
+          setCachedAiResponse(cacheKey, { text: fullText });
+        }
+        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+        res.end();
+      }
+      return;
+    } catch (err: unknown) {
+      console.error('Hope Drive stream error:', err);
+      const message = err instanceof Error ? err.message : 'Hope AI stream failed.';
+      if (!res.headersSent) {
+        return res.status(502).json({ error: message });
+      }
+      if (!clientClosed) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`);
+        res.end();
+      }
+      return;
     }
   });
 
@@ -5743,39 +6326,53 @@ Question: ${String(question || 'Provide a clear bulleted summary, key concepts, 
       const { title = '', fileTitle = '', fileType = 'DOC', question = '', content = '', fileContent = '', imageDataUrl = '' } = req.body ?? {};
       const resolvedTitle = String(title || fileTitle || 'Document').slice(0, 160);
       const resolvedContent = String(content || fileContent || '').slice(0, 12000);
+      const driveCacheKey = !imageDataUrl
+        ? buildAiCacheKey('/api/ai/drive-assistant', user, { resolvedTitle, fileType, question, excerpt: resolvedContent.slice(0, 2000) })
+        : null;
+      if (driveCacheKey) {
+        const cachedDrive = getCachedAiResponse(driveCacheKey);
+        if (cachedDrive) {
+          return res.json({ ...cachedDrive, cached: true });
+        }
+      }
       const qaPrompt = `User: ${formatUserAiContext(user)}
 File Title: ${resolvedTitle} (${String(fileType).slice(0, 20)})
 File Content / Notes:
 ${resolvedContent || 'No inline text extracted; examine file title and metadata carefully.'}
 Question: ${String(question || 'Provide a clear summary and key takeaways for this file.').slice(0, 800)}`;
       const qaImagePart = extractImageInlinePart(imageDataUrl);
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: qaImagePart ? [{ text: qaPrompt }, qaImagePart] : qaPrompt,
-          config: {
-            systemInstruction:
-              'You are Hope AI, the built-in file reading copilot in Hope Drive. Ground every answer in the provided file content and explain clearly.',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-                answer: { type: Type.STRING },
+      const fastPick = selectFastOrDeepModel(user, true);
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastPick.model,
+            contents: qaImagePart ? [{ text: qaPrompt }, qaImagePart] : qaPrompt,
+            config: {
+              systemInstruction:
+                'You are Hope AI, the built-in file reading copilot in Hope Drive. Ground every answer in the provided file content and explain clearly.',
+              thinkingConfig: { thinkingLevel: fastPick.thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  answer: { type: Type.STRING },
+                },
+                required: ['summary', 'keyPoints', 'answer'],
               },
-              required: ['summary', 'keyPoints', 'answer'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 14_000 }
       );
       const parsed = safeParseJson<{ summary?: string; keyPoints?: string[]; answer?: string }>(resp.text, {});
-      return res.json({
+      const payloadOut = {
         summary: parsed.summary || parsed.answer || '',
         keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 6) : [],
         answer: parsed.answer || parsed.summary || '',
-      });
+      };
+      if (driveCacheKey) setCachedAiResponse(driveCacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Drive assistant AI error:', err);
       return res.status(502).json({
@@ -5962,10 +6559,25 @@ Specific Focus Request: ${String(focusQuestion || 'Provide a complete marking-sc
           }))
         : [];
 
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `User: ${formatUserAiContext(user)}
+      const calCacheKey = buildAiCacheKey('/api/ai/calendar-assist', user, {
+        mode,
+        prompt,
+        today,
+        compactEvents,
+        compactAssignments,
+        compactAssessments,
+      });
+      const cachedCal = getCachedAiResponse(calCacheKey);
+      if (cachedCal) {
+        return res.json({ ...cachedCal, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `User: ${formatUserAiContext(user)}
 Today ISO Date: ${String(today).slice(0, 20)}
 Mode: ${String(mode).slice(0, 30)}
 User Scheduling Request: ${String(prompt || 'Analyze my upcoming week, highlight deadline collisions or heavy study days, and propose focused revision blocks with notification reminders.').slice(0, 800)}
@@ -5974,37 +6586,38 @@ Upcoming School Events: ${JSON.stringify(compactEvents)}
 Assignments Due: ${JSON.stringify(compactAssignments)}
 Assessments & Exams: ${JSON.stringify(compactAssessments)}
 Existing Reminders: ${JSON.stringify(compactReminders)}`,
-          config: {
-            systemInstruction:
-              'You are the EduPulse AI Calendar & Reminder Planner. Always output valid YYYY-MM-DD dates >= today and 24-hour HH:MM times (e.g., "16:30"). Detect deadline clusters, warn clearly about tight turnarounds, and propose 2 to 5 concrete revision/reminder blocks with realistic leadMinutes (0, 15, 60, or 1440) and recurrence ("NONE", "DAILY", or "WEEKLY").',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                riskAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                proposedBlocks: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      date: { type: Type.STRING },
-                      time: { type: Type.STRING },
-                      leadMinutes: { type: Type.NUMBER },
-                      recurrence: { type: Type.STRING, enum: ['NONE', 'DAILY', 'WEEKLY'] },
-                      details: { type: Type.STRING },
-                      category: { type: Type.STRING },
+            config: {
+              systemInstruction:
+                'You are the EduPulse AI Calendar & Reminder Planner. Always output valid YYYY-MM-DD dates >= today and 24-hour HH:MM times (e.g., "16:30"). Detect deadline clusters, warn clearly about tight turnarounds, and propose 2 to 5 concrete revision/reminder blocks with realistic leadMinutes (0, 15, 60, or 1440) and recurrence ("NONE", "DAILY", or "WEEKLY").',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  riskAlerts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  proposedBlocks: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        date: { type: Type.STRING },
+                        time: { type: Type.STRING },
+                        leadMinutes: { type: Type.NUMBER },
+                        recurrence: { type: Type.STRING, enum: ['NONE', 'DAILY', 'WEEKLY'] },
+                        details: { type: Type.STRING },
+                        category: { type: Type.STRING },
+                      },
+                      required: ['title', 'date', 'time', 'leadMinutes', 'recurrence', 'details', 'category'],
                     },
-                    required: ['title', 'date', 'time', 'leadMinutes', 'recurrence', 'details', 'category'],
                   },
                 },
+                required: ['summary', 'riskAlerts', 'proposedBlocks'],
               },
-              required: ['summary', 'riskAlerts', 'proposedBlocks'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6021,13 +6634,15 @@ Existing Reminders: ${JSON.stringify(compactReminders)}`,
         }>;
       }>(resp.text, {});
 
-      return res.json({
+      const payloadOut = {
         plan: {
           summary: parsed.summary || 'Schedule reviewed.',
           riskAlerts: Array.isArray(parsed.riskAlerts) ? parsed.riskAlerts.slice(0, 6) : [],
           proposedBlocks: Array.isArray(parsed.proposedBlocks) ? parsed.proposedBlocks.slice(0, 6) : [],
         },
-      });
+      };
+      setCachedAiResponse(calCacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Calendar AI assist error:', err);
       return res.status(502).json({
@@ -6068,30 +6683,39 @@ Existing Reminders: ${JSON.stringify(compactReminders)}`,
           }))
         : [];
 
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Student: ${String(studentName).slice(0, 120)} at ${String(schoolName).slice(0, 120)}
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+      const cacheKey = buildAiCacheKey('/api/ai/report-card-insights', user, req.body);
+      const cachedPayload = getCachedAiResponse(cacheKey);
+      if (cachedPayload) {
+        return res.json({ ...cachedPayload, cached: true });
+      }
+
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `Student: ${String(studentName).slice(0, 120)} at ${String(schoolName).slice(0, 120)}
 Attendance Rate: ${Math.max(0, Math.min(100, Number(attendancePct) || 0))}%
 Recorded Grades: ${JSON.stringify(compactGrades)}
 ${formatMandateBlock(user)}`,
-          config: {
-            systemInstruction:
-              'You are an encouraging academic advisor writing a concise student report card commentary, identifying top academic strengths, focus subjects, and 3 to 5 actionable weekly study tasks.',
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                narrativeSummary: { type: Type.STRING },
-                strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-                focusAreas: { type: Type.ARRAY, items: { type: Type.STRING } },
-                weeklyStudyPlan: { type: Type.ARRAY, items: { type: Type.STRING } },
+            config: {
+              systemInstruction:
+                'You are an encouraging academic advisor writing a concise student report card commentary, identifying top academic strengths, focus subjects, and 3 to 5 actionable weekly study tasks.',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  narrativeSummary: { type: Type.STRING },
+                  strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  focusAreas: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  weeklyStudyPlan: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['narrativeSummary', 'strengths', 'focusAreas', 'weeklyStudyPlan'],
               },
-              required: ['narrativeSummary', 'strengths', 'focusAreas', 'weeklyStudyPlan'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6101,7 +6725,7 @@ ${formatMandateBlock(user)}`,
         weeklyStudyPlan?: string[];
       }>(resp.text, {});
 
-      return res.json({
+      const payloadOut = {
         insights: {
           narrativeSummary:
             parsed.narrativeSummary || 'Keep building steady momentum across your core subjects this term.',
@@ -6109,7 +6733,9 @@ ${formatMandateBlock(user)}`,
           focusAreas: Array.isArray(parsed.focusAreas) ? parsed.focusAreas.slice(0, 5) : [],
           weeklyStudyPlan: Array.isArray(parsed.weeklyStudyPlan) ? parsed.weeklyStudyPlan.slice(0, 5) : [],
         },
-      });
+      };
+      setCachedAiResponse(cacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Report card AI error:', err);
       return res.status(502).json({
@@ -6134,28 +6760,37 @@ ${formatMandateBlock(user)}`,
         });
       }
       const { present = 0, late = 0, excused = 0, absent = 0, recentClasses = [] } = req.body ?? {};
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `User: ${formatUserAiContext(user)}
+      const cacheKey = buildAiCacheKey('/api/ai/attendance-coach', user, req.body);
+      const cachedPayload = getCachedAiResponse(cacheKey);
+      if (cachedPayload) {
+        return res.json({ ...cachedPayload, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `User: ${formatUserAiContext(user)}
 Attendance Counts: Present=${Number(present) || 0}, Late=${Number(late) || 0}, Excused=${Number(excused) || 0}, Absent=${Number(absent) || 0}
 Recent Classes: ${JSON.stringify(Array.isArray(recentClasses) ? recentClasses.slice(0, 12) : [])}`,
-          config: {
-            systemInstruction:
-              'You are a supportive academic attendance coach. Provide a clear summary, risk status ("ON_TRACK" | "WATCH" | "PRIORITY"), and 3 practical punctuality or catch-up habits.',
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                statusLabel: { type: Type.STRING, enum: ['ON_TRACK', 'WATCH', 'PRIORITY'] },
-                summary: { type: Type.STRING },
-                coachingTips: { type: Type.ARRAY, items: { type: Type.STRING } },
+            config: {
+              systemInstruction:
+                'You are a supportive academic attendance coach. Provide a clear summary, risk status ("ON_TRACK" | "WATCH" | "PRIORITY"), and 3 practical punctuality or catch-up habits.',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  statusLabel: { type: Type.STRING, enum: ['ON_TRACK', 'WATCH', 'PRIORITY'] },
+                  summary: { type: Type.STRING },
+                  coachingTips: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['statusLabel', 'summary', 'coachingTips'],
               },
-              required: ['statusLabel', 'summary', 'coachingTips'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6164,7 +6799,7 @@ Recent Classes: ${JSON.stringify(Array.isArray(recentClasses) ? recentClasses.sl
         coachingTips?: string[];
       }>(resp.text, {});
 
-      return res.json({
+      const payloadOut = {
         coach: {
           statusLabel:
             parsed.statusLabel === 'WATCH' || parsed.statusLabel === 'PRIORITY'
@@ -6173,7 +6808,9 @@ Recent Classes: ${JSON.stringify(Array.isArray(recentClasses) ? recentClasses.sl
           summary: parsed.summary || 'Attendance consistency reviewed.',
           coachingTips: Array.isArray(parsed.coachingTips) ? parsed.coachingTips.slice(0, 4) : [],
         },
-      });
+      };
+      setCachedAiResponse(cacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Attendance AI coach error:', err);
       return res.status(502).json({
@@ -6202,41 +6839,49 @@ Recent Classes: ${JSON.stringify(Array.isArray(recentClasses) ? recentClasses.sl
       if (cleanContent.length < 10) {
         return res.status(400).json({ error: 'Write at least 10 characters in your note before running AI Assist.' });
       }
+      const cacheKey = buildAiCacheKey('/api/ai/note-smart-assist', user, { title, content: cleanContent });
+      const cachedPayload = getCachedAiResponse(cacheKey);
+      if (cachedPayload) {
+        return res.json({ ...cachedPayload, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
 
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `User: ${formatUserAiContext(user)}
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `User: ${formatUserAiContext(user)}
 Note Title: ${String(title).slice(0, 140)}
 Note Content:
 ${cleanContent}`,
-          config: {
-            systemInstruction:
-              'Summarize the note cleanly, generate 2 to 4 concise Q&A study flashcards, and extract up to 4 clear student action/to-do tasks.',
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                keyTakeaways: { type: Type.ARRAY, items: { type: Type.STRING } },
-                flashcards: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      front: { type: Type.STRING },
-                      back: { type: Type.STRING },
+            config: {
+              systemInstruction:
+                'Summarize the note cleanly, generate 2 to 4 concise Q&A study flashcards, and extract up to 4 clear student action/to-do tasks.',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  keyTakeaways: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  flashcards: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        front: { type: Type.STRING },
+                        back: { type: Type.STRING },
+                      },
+                      required: ['front', 'back'],
                     },
-                    required: ['front', 'back'],
                   },
+                  extractedTodos: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
-                extractedTodos: { type: Type.ARRAY, items: { type: Type.STRING } },
+                required: ['summary', 'keyTakeaways', 'flashcards', 'extractedTodos'],
               },
-              required: ['summary', 'keyTakeaways', 'flashcards', 'extractedTodos'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6246,14 +6891,16 @@ ${cleanContent}`,
         extractedTodos?: string[];
       }>(resp.text, {});
 
-      return res.json({
+      const payloadOut = {
         assist: {
           summary: parsed.summary || 'Note summarized.',
           keyTakeaways: Array.isArray(parsed.keyTakeaways) ? parsed.keyTakeaways.slice(0, 5) : [],
           flashcards: Array.isArray(parsed.flashcards) ? parsed.flashcards.slice(0, 5) : [],
           extractedTodos: Array.isArray(parsed.extractedTodos) ? parsed.extractedTodos.slice(0, 5) : [],
         },
-      });
+      };
+      setCachedAiResponse(cacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Note smart assist error:', err);
       return res.status(502).json({
@@ -6298,6 +6945,9 @@ ${cleanContent}`,
 
       const wantsDiagram = mode === 'diagram' || /\b(diagram|flowchart|mind ?map|visual|chart|svg)\b/i.test(cleanMessage);
       const imagePart = extractImageInlinePart(imageDataUrl);
+      const noteChatModelPick = wantsDiagram
+        ? { model: 'gemini-4-hydrogen' as const, thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) }
+        : selectFastOrDeepModel(user, true);
       const promptBody = `User: ${formatUserAiContext(user)}
 Note Title: ${String(noteTitle).slice(0, 140)}
 Note Content:
@@ -6306,29 +6956,31 @@ ${safeHistory ? `\nConversation History:\n${safeHistory}` : ''}
 Request Mode: ${String(mode).slice(0, 30)}
 User Message: ${cleanMessage}`;
 
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: imagePart ? [{ text: promptBody }, imagePart] : promptBody,
-          config: {
-            systemInstruction: `You are EduPulse Notes Chat AI—a helpful, concise study and productivity companion embedded inside the user's Private Notes Pad. Ground answers in the note content when relevant, propose crisp follow-up ideas, and ${
-              wantsDiagram
-                ? 'include a clean, readable, self-contained educational <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg> diagram in diagramSvg without <script> or inline event handlers.'
-                : 'set diagramSvg to an empty string unless a visual diagram was asked for.'
-            }`,
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                reply: { type: Type.STRING },
-                suggestedActions: { type: Type.ARRAY, items: { type: Type.STRING } },
-                diagramSvg: { type: Type.STRING },
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: noteChatModelPick.model,
+            contents: imagePart ? [{ text: promptBody }, imagePart] : promptBody,
+            config: {
+              systemInstruction: `You are EduPulse Notes Chat AI—a helpful, concise study and productivity companion embedded inside the user's Private Notes Pad. Ground answers in the note content when relevant, propose crisp follow-up ideas, and ${
+                wantsDiagram
+                  ? 'include a clean, readable, self-contained educational <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">...</svg> diagram in diagramSvg without <script> or inline event handlers.'
+                  : 'set diagramSvg to an empty string unless a visual diagram was asked for.'
+              }`,
+              thinkingConfig: { thinkingLevel: noteChatModelPick.thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  reply: { type: Type.STRING },
+                  suggestedActions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  diagramSvg: { type: Type.STRING },
+                },
+                required: ['reply', 'suggestedActions', 'diagramSvg'],
               },
-              required: ['reply', 'suggestedActions', 'diagramSvg'],
             },
-          },
-        })
+          }),
+        { timeoutMs: wantsDiagram ? 22_000 : 14_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6355,6 +7007,99 @@ User Message: ${cleanMessage}`;
       return res.status(502).json({
         error: err instanceof Error ? err.message : 'Notes Chat AI failed.',
       });
+    }
+  });
+
+  // 16b. Real-Time Streaming Notes Chat AI (SSE fast text & image Q&A grounded in active note)
+  app.post('/api/ai/note-chat-stream', requireSchoolAuth, async (req: AuthedRequest, res: Response) => {
+    const ai = getAiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Gemini AI is not configured on the server (GEMINI_API_KEY missing).',
+      });
+    }
+
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
+    try {
+      const user = req.verifiedUser!;
+      if (!user.aiPrivilege.allowTutor && !user.aiPrivilege.allowTeacherAssistant) {
+        return res.status(403).json({
+          error: 'Notes Chat AI is disabled for your email in the Admin AI Privilege matrix.',
+        });
+      }
+      const {
+        noteTitle = 'Study Note',
+        noteContent = '',
+        message = '',
+        history = [],
+        imageDataUrl = '',
+      } = req.body ?? {};
+      const cleanMessage = String(message || '').trim().slice(0, 1800);
+      if (cleanMessage.length < 2) {
+        return res.status(400).json({ error: 'Type a question or request for Notes Chat AI.' });
+      }
+      const safeHistory = Array.isArray(history)
+        ? history
+            .slice(-6)
+            .map((h: { role?: string; text?: string }) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${String(h.text || '').slice(0, 600)}`)
+            .join('\n')
+        : '';
+
+      const imagePart = extractImageInlinePart(imageDataUrl);
+      const { model: streamModel, thinkingLevel: streamThinking } = selectFastOrDeepModel(user, true);
+
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const promptBody = `User: ${formatUserAiContext(user)}
+Note Title: ${String(noteTitle).slice(0, 140)}
+Note Content:
+${String(noteContent || '(Empty note yet)').slice(0, 7000)}
+${safeHistory ? `\nConversation History:\n${safeHistory}` : ''}
+User Question: ${cleanMessage}`;
+
+      const stream = await ai.models.generateContentStream({
+        model: streamModel,
+        contents: imagePart ? [{ text: promptBody }, imagePart] : promptBody,
+        config: {
+          systemInstruction:
+            'You are EduPulse Notes Chat AI—a fast, concise study companion embedded in the user’s Private Notes Pad. Ground answers clearly in the active note or attached image, using short bullets and step-by-step explanations.',
+          thinkingConfig: { thinkingLevel: streamThinking },
+        },
+      });
+
+      for await (const chunk of stream) {
+        if (clientClosed) break;
+        const deltaText = chunk.text || '';
+        if (deltaText) {
+          res.write(`data: ${JSON.stringify({ type: 'delta', text: deltaText })}\n\n`);
+        }
+      }
+
+      if (!clientClosed) {
+        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+        res.end();
+      }
+      return;
+    } catch (err: unknown) {
+      console.error('Note chat stream error:', err);
+      const message = err instanceof Error ? err.message : 'Notes Chat stream failed.';
+      if (!res.headersSent) {
+        return res.status(502).json({ error: message });
+      }
+      if (!clientClosed) {
+        res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`);
+        res.end();
+      }
+      return;
     }
   });
 
@@ -6385,45 +7130,54 @@ User Message: ${cleanMessage}`;
         return res.status(400).json({ error: 'Write note text or scheduling instructions first.' });
       }
 
-      const resp = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `User: ${formatUserAiContext(user)}
+      const schedCacheKey = buildAiCacheKey('/api/ai/note-schedule', user, { noteTitle, cleanNote, cleanPrompt, today });
+      const cachedSched = getCachedAiResponse(schedCacheKey);
+      if (cachedSched) {
+        return res.json({ ...cachedSched, cached: true });
+      }
+      const { model: fastModel, thinkingLevel: fastThinking } = selectFastOrDeepModel(user, true);
+
+      const resp = await generateWithRetry(
+        () =>
+          ai.models.generateContent({
+            model: fastModel,
+            contents: `User: ${formatUserAiContext(user)}
 Today ISO Date: ${String(today).slice(0, 20)}
 Note Title: ${String(noteTitle).slice(0, 140)}
 Note Content:
 ${cleanNote || '(Use scheduling instructions below)'}
 Additional Scheduling Instructions: ${cleanPrompt || 'Extract any exams, deadlines, classes, or revision milestones and build a realistic study schedule.'}`,
-          config: {
-            systemInstruction:
-              'Convert notes and scheduling goals into concrete calendar events & bell reminders. Output 1 to 6 actionable schedule blocks with valid YYYY-MM-DD dates >= today, 24-hour HH:MM times, valid category ("Academics" | "Exams" | "STEM" | "Sports" | "Community"), concise notes, leadMinutes (0, 15, or 30), and recurrence ("NONE" | "DAILY" | "WEEKLY").',
-            thinkingConfig: { thinkingLevel: resolveThinkingLevel(user, ThinkingLevel.LOW) },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                summary: { type: Type.STRING },
-                events: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      date: { type: Type.STRING },
-                      time: { type: Type.STRING },
-                      category: { type: Type.STRING, enum: ['Academics', 'Exams', 'STEM', 'Sports', 'Community'] },
-                      notes: { type: Type.STRING },
-                      leadMinutes: { type: Type.NUMBER },
-                      recurrence: { type: Type.STRING, enum: ['NONE', 'DAILY', 'WEEKLY'] },
+            config: {
+              systemInstruction:
+                'Convert notes and scheduling goals into concrete calendar events & bell reminders. Output 1 to 6 actionable schedule blocks with valid YYYY-MM-DD dates >= today, 24-hour HH:MM times, valid category ("Academics" | "Exams" | "STEM" | "Sports" | "Community"), concise notes, leadMinutes (0, 15, or 30), and recurrence ("NONE" | "DAILY" | "WEEKLY").',
+              thinkingConfig: { thinkingLevel: fastThinking },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  events: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        date: { type: Type.STRING },
+                        time: { type: Type.STRING },
+                        category: { type: Type.STRING, enum: ['Academics', 'Exams', 'STEM', 'Sports', 'Community'] },
+                        notes: { type: Type.STRING },
+                        leadMinutes: { type: Type.NUMBER },
+                        recurrence: { type: Type.STRING, enum: ['NONE', 'DAILY', 'WEEKLY'] },
+                      },
+                      required: ['title', 'date', 'time', 'category', 'notes', 'leadMinutes', 'recurrence'],
                     },
-                    required: ['title', 'date', 'time', 'category', 'notes', 'leadMinutes', 'recurrence'],
                   },
                 },
+                required: ['summary', 'events'],
               },
-              required: ['summary', 'events'],
             },
-          },
-        })
+          }),
+        { timeoutMs: 16_000 }
       );
 
       const parsed = safeParseJson<{
@@ -6457,12 +7211,14 @@ Additional Scheduling Instructions: ${cleanPrompt || 'Extract any exams, deadlin
             : 'NONE') as 'NONE' | 'DAILY' | 'WEEKLY',
         }));
 
-      return res.json({
+      const payloadOut = {
         schedule: {
           summary: parsed.summary || 'Schedule generated from note.',
           events,
         },
-      });
+      };
+      setCachedAiResponse(schedCacheKey, payloadOut);
+      return res.json(payloadOut);
     } catch (err: unknown) {
       console.error('Note schedule AI error:', err);
       return res.status(502).json({
@@ -6471,19 +7227,51 @@ Additional Scheduling Instructions: ${cleanPrompt || 'Extract any exams, deadlin
     }
   });
 
-  // Vite middleware in dev, static serving in production
+  // Redundant duplicate AI routes pruned; active cached/hardened handlers registered cleanly above.
+
+  // Hardened JSON 404 barrier for ALL unmatched /api/* routes (both Dev & Production)
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.path}`,
+      code: 'API_NOT_FOUND',
+    });
+  });
+
+  // Global Express JSON error handler for any uncaught error on /api/*
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error('Unhandled /api error:', err);
+      const status =
+        typeof (err as { status?: number }).status === 'number' ? (err as { status: number }).status : 500;
+      return res.status(status).json({
+        error: err instanceof Error ? err.message : 'Internal AI server error.',
+        code: 'API_INTERNAL_ERROR',
+      });
+    }
+    return next(err);
+  });
+
+  // Vite middleware in dev, static serving in production (never intercepts /api/*)
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        return next();
+      }
+      return vite.middlewares(req, res, next);
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) {
+        return next();
+      }
+      return res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 

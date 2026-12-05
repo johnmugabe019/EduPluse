@@ -18,23 +18,36 @@ import {
 } from 'lucide-react';
 import { ClassicProportionPieChart } from '../ClassicProportionPieChart';
 import { callServerAI, connectWorkspaceScopes } from '../../lib/firebase';
-import { createRecord, deleteRecord, logAuditEvent, updateRecord } from '../../lib/firestoreService';
+import {
+  createRecord,
+  deleteRecord,
+  logAuditEvent,
+  recordOfficialGrade,
+  syncClassLeaderboardSnapshot,
+  updateRecord,
+} from '../../lib/firestoreService';
 import { exportToCsv, printReportPdf } from '../../lib/exportUtils';
 import { todayIso } from '../../lib/holidays';
 import {
   createGoogleFormQuiz,
+  createGoogleSpreadsheet,
   getGoogleForm,
   GoogleFormResponseItem,
   GoogleFormSummary,
+  GoogleSheetSummary,
   listGoogleFormResponses,
   openGoogleDrivePicker,
+  readGoogleSpreadsheetValues,
 } from '../../lib/workspace';
 import { BrandLogo, resolveSchoolLogo } from '../../lib/branding';
 import { ModuleContextProps } from '../../lib/roleTheme';
 import { MemphisIllustration } from '../MemphisIllustration';
 import { GradersSystemPanel } from './GradersSystemPanel';
+import { NamedGradebooksPanel } from './NamedGradebooksPanel';
 import {
   Assessment,
+  Enrollment,
+  Gradebook,
   GradeRecord,
   GraderPromotion,
   QuizQuestion,
@@ -45,7 +58,7 @@ import {
   UserProfile,
 } from '../../types/academic';
 
-type StudioSubTab = 'builder' | 'grading' | 'graders' | 'governance';
+type StudioSubTab = 'builder' | 'gradebooks' | 'grading' | 'graders' | 'governance';
 
 function computeLetterGrade(pct: number): string {
   if (pct >= 90) return 'A';
@@ -59,9 +72,11 @@ export const AssessmentStudioView: React.FC<
   ModuleContextProps & {
     schools?: School[];
     classes: SchoolClass[];
+    gradebooks?: Gradebook[];
     assessments: Assessment[];
     grades: GradeRecord[];
     submissions: Submission[];
+    enrollments?: Enrollment[];
     allUsers: UserProfile[];
     selectedClassId?: string;
     promotions?: GraderPromotion[];
@@ -75,9 +90,11 @@ export const AssessmentStudioView: React.FC<
   askConfirm,
   schools = [],
   classes,
+  gradebooks = [],
   assessments,
   grades,
   submissions,
+  enrollments = [],
   allUsers,
   selectedClassId = '',
   promotions = [],
@@ -179,6 +196,11 @@ export const AssessmentStudioView: React.FC<
   const [formResponses, setFormResponses] = useState<GoogleFormResponseItem[]>([]);
   const [formsBusy, setFormsBusy] = useState(false);
   const [formsError, setFormsError] = useState<string | null>(null);
+
+  // Google Sheets Gradebook Export & Preview state
+  const [sheetsBusy, setSheetsBusy] = useState(false);
+  const [exportedSheet, setExportedSheet] = useState<GoogleSheetSummary | null>(null);
+  const [previewSheet, setPreviewSheet] = useState<{ title: string; values: string[][] } | null>(null);
 
   // Analytics metrics
   const gradeAveragePct = useMemo(() => {
@@ -383,6 +405,10 @@ export const AssessmentStudioView: React.FC<
 
   const handleRecordGrade = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isStaff) {
+      notify('Only Teachers and Administrators can record grades.', 'error');
+      return;
+    }
     const asmt = assessments.find((a) => a.id === gradeAssessmentId);
     const st = students.find((s) => s.uid === gradeStudentId);
     const scoreNum = Number(gradeScore);
@@ -394,18 +420,53 @@ export const AssessmentStudioView: React.FC<
     const letter = computeLetterGrade(pct);
 
     try {
-      await createRecord('grades', {
+      const gradeId = await recordOfficialGrade(user, {
         classId: asmt.classId,
+        schoolId: asmt.schoolId || user.schoolId,
         assessmentId: asmt.id,
         assessmentTitle: asmt.title,
+        sourceType: 'ASSESSMENT',
         studentId: st.uid,
         studentName: st.displayName,
         score: scoreNum,
         maxScore: asmt.maxScore,
         letterGrade: letter,
         remarks: gradeRemarks.trim(),
-        recordedBy: user.uid,
       });
+      const targetCls = classes.find((c) => c.id === asmt.classId);
+      if (targetCls) {
+        const nextGrades: GradeRecord[] = [
+          ...grades.filter(
+            (g) => !(g.classId === asmt.classId && g.assessmentId === asmt.id && g.studentId === st.uid)
+          ),
+          {
+            id: gradeId,
+            classId: asmt.classId,
+            schoolId: asmt.schoolId || user.schoolId,
+            assessmentId: asmt.id,
+            assessmentTitle: asmt.title,
+            sourceType: 'ASSESSMENT',
+            studentId: st.uid,
+            studentName: st.displayName,
+            score: scoreNum,
+            maxScore: asmt.maxScore,
+            letterGrade: letter,
+            remarks: gradeRemarks.trim(),
+            recordedBy: user.uid,
+            recordedByName: user.displayName,
+            recordedByRole: user.role === 'ADMINISTRATOR' ? 'ADMINISTRATOR' : 'TEACHER',
+          },
+        ];
+        await syncClassLeaderboardSnapshot(user, {
+          schoolClass: targetCls,
+          enrollments,
+          assignments: [],
+          assessments,
+          submissions,
+          grades: nextGrades,
+          allUsers,
+        }).catch(() => {});
+      }
       setGradeScore('');
       setGradeRemarks('');
       notify(`Recorded ${scoreNum}/${asmt.maxScore} (${letter}) for ${st.displayName}.`, 'success');
@@ -618,10 +679,125 @@ export const AssessmentStudioView: React.FC<
     });
   };
 
+  const handleExportGradebookToSheets = () => {
+    const clsName =
+      classes.find((c) => c.id === effectiveClassFilter)?.name || 'All School Classes';
+    askConfirm({
+      title: 'Export Gradebook to Google Sheets',
+      description: `Create a Google Spreadsheet with ${filteredGrades.length} gradebook record(s) for ${clsName}?`,
+      confirmLabel: 'Export to Google Sheets',
+      onConfirm: async () => {
+        setSheetsBusy(true);
+        try {
+          const rows = filteredGrades.map((g) => {
+            const stu = allUsers.find((u) => u.uid === g.studentId);
+            const cls = classes.find((c) => c.id === g.classId);
+            const pct = g.maxScore > 0 ? Math.round((g.score / g.maxScore) * 100) : 0;
+            return [
+              stu?.displayName || g.studentName || g.studentId,
+              stu?.email || '',
+              cls?.name || g.classId || 'Class',
+              g.assessmentTitle || 'Assessment',
+              g.score,
+              g.maxScore,
+              `${pct}%`,
+              g.letterGrade || computeLetterGrade(pct),
+              g.remarks || '',
+            ];
+          });
+          let sheet: GoogleSheetSummary;
+          try {
+            sheet = await createGoogleSpreadsheet({
+              title: `EduPulse Gradebook — ${clsName} (${todayIso()})`,
+              sheetTitle: 'Gradebook',
+              headers: [
+                'Student',
+                'Email',
+                'Class',
+                'Assessment',
+                'Score',
+                'Max Score',
+                'Percentage',
+                'Letter Grade',
+                'Remarks',
+              ],
+              rows,
+            });
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('sheets');
+              sheet = await createGoogleSpreadsheet({
+                title: `EduPulse Gradebook — ${clsName} (${todayIso()})`,
+                sheetTitle: 'Gradebook',
+                headers: [
+                  'Student',
+                  'Email',
+                  'Class',
+                  'Assessment',
+                  'Score',
+                  'Max Score',
+                  'Percentage',
+                  'Letter Grade',
+                  'Remarks',
+                ],
+                rows,
+              });
+            } else {
+              throw err;
+            }
+          }
+          setExportedSheet(sheet);
+          notify(`Exported "${sheet.title}" to Google Sheets.`, 'success');
+        } catch (err: unknown) {
+          notify(
+            err instanceof Error ? err.message : 'Unable to export gradebook to Google Sheets.',
+            'error'
+          );
+        } finally {
+          setSheetsBusy(false);
+        }
+      },
+    });
+  };
+
+  const handlePickAndPreviewGoogleSheet = async () => {
+    setSheetsBusy(true);
+    try {
+      let picked;
+      try {
+        picked = await openGoogleDrivePicker('sheets');
+      } catch (err) {
+        if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+          await connectWorkspaceScopes('sheets');
+          picked = await openGoogleDrivePicker('sheets');
+        } else {
+          throw err;
+        }
+      }
+      if (picked?.id) {
+        const data = await readGoogleSpreadsheetValues(picked.id, 'A1:Z30');
+        setPreviewSheet(data);
+        notify(`Loaded Google Sheet "${data.title}".`, 'success');
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to inspect Google Sheet.', 'error');
+    } finally {
+      setSheetsBusy(false);
+    }
+  };
+
   const handleSyncFormResponseToGradebook = (resp: GoogleFormResponseItem) => {
+    if (!isStaff) {
+      notify('Only Teachers and Administrators can record grades.', 'error');
+      return;
+    }
     const score = Number(resp.totalScore ?? 0);
     const maxPts = Math.max(10, score);
     const targetCls = classes.find((c) => c.id === effectiveClassFilter) || classes[0];
+    if (!targetCls) {
+      notify('Create or select a class before syncing Google Form grades.', 'error');
+      return;
+    }
     askConfirm({
       title: 'Record Google Form Score in Gradebook',
       description: `Save score ${score}/${maxPts} for "${resp.respondentEmail}" (${activeForm?.title || 'Google Form'}) into Gradebook?`,
@@ -632,18 +808,53 @@ export const AssessmentStudioView: React.FC<
             (s) => s.email.toLowerCase() === (resp.respondentEmail || '').toLowerCase()
           );
           const pct = (score / maxPts) * 100;
-          await createRecord('grades', {
-            classId: targetCls?.id || 'cls_general',
-            assessmentId: activeForm?.formId || 'google_form',
+          const letter = computeLetterGrade(pct);
+          const safeFormId = (activeForm?.formId || 'google_form').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeStudentId = (matchedStudent?.uid || resp.responseId || 'respondent').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const gradeId = await recordOfficialGrade(user, {
+            classId: targetCls.id,
+            schoolId: targetCls.schoolId || user.schoolId,
+            assessmentId: safeFormId,
             assessmentTitle: activeForm?.title || 'Google Form Quiz',
-            studentId: matchedStudent?.uid || resp.responseId,
+            sourceType: 'GOOGLE_FORM',
+            studentId: safeStudentId,
             studentName: matchedStudent?.displayName || resp.respondentEmail || 'Respondent',
             score,
             maxScore: maxPts,
-            letterGrade: computeLetterGrade(pct),
+            letterGrade: letter,
             remarks: 'Synced from Google Forms',
-            recordedBy: user.uid,
           });
+          const nextGrades: GradeRecord[] = [
+            ...grades.filter(
+              (g) => !(g.classId === targetCls.id && g.assessmentId === safeFormId && g.studentId === safeStudentId)
+            ),
+            {
+              id: gradeId,
+              classId: targetCls.id,
+              schoolId: targetCls.schoolId || user.schoolId,
+              assessmentId: safeFormId,
+              assessmentTitle: activeForm?.title || 'Google Form Quiz',
+              sourceType: 'GOOGLE_FORM',
+              studentId: safeStudentId,
+              studentName: matchedStudent?.displayName || resp.respondentEmail || 'Respondent',
+              score,
+              maxScore: maxPts,
+              letterGrade: letter,
+              remarks: 'Synced from Google Forms',
+              recordedBy: user.uid,
+              recordedByName: user.displayName,
+              recordedByRole: user.role === 'ADMINISTRATOR' ? 'ADMINISTRATOR' : 'TEACHER',
+            },
+          ];
+          await syncClassLeaderboardSnapshot(user, {
+            schoolClass: targetCls,
+            enrollments,
+            assignments: [],
+            assessments,
+            submissions,
+            grades: nextGrades,
+            allUsers,
+          }).catch(() => {});
           notify('Synced Google Form response to Gradebook!', 'success');
         } catch (err: unknown) {
           notify(err instanceof Error ? err.message : 'Unable to sync grade.', 'error');
@@ -685,8 +896,8 @@ export const AssessmentStudioView: React.FC<
             <div className="flex items-center gap-3">
               <MemphisIllustration
                 scene="assessment"
-                className="hidden h-20 w-28 shrink-0 lg:block"
-                imgClassName="h-full w-full object-contain bg-white p-1"
+                className="hidden h-20 w-32 shrink-0 lg:block"
+                imgClassName="h-full w-full object-cover"
               />
             </div>
           </div>
@@ -772,6 +983,7 @@ export const AssessmentStudioView: React.FC<
             {(
               [
                 { id: 'builder', label: 'Assessment Builder & Bank' },
+                { id: 'gradebooks', label: `Named Gradebooks (${gradebooks.length})` },
                 { id: 'grading', label: `Grading Queue & Gradebook (${pendingSubmissions.length})` },
                 { id: 'graders', label: `Graders, Promotions & Transcripts (${promotions.length + transcripts.length})` },
                 { id: 'governance', label: 'Google Forms & Results Release' },
@@ -886,6 +1098,39 @@ export const AssessmentStudioView: React.FC<
             </button>
           )}
         </div>
+      )}
+
+      {/* Student Connected Named Gradebooks (Own Marks & % Only) */}
+      {!isStaff && !studentShowTranscripts && (
+        <NamedGradebooksPanel
+          user={user}
+          palette={palette}
+          notify={notify}
+          askConfirm={askConfirm}
+          classes={classes}
+          gradebooks={gradebooks}
+          grades={grades}
+          enrollments={enrollments}
+          allUsers={allUsers}
+          assessments={assessments}
+          compactStudentMode
+        />
+      )}
+
+      {/* TAB: Staff Named Gradebooks Matrix */}
+      {isStaff && subTab === 'gradebooks' && (
+        <NamedGradebooksPanel
+          user={user}
+          palette={palette}
+          notify={notify}
+          askConfirm={askConfirm}
+          classes={classes}
+          gradebooks={gradebooks}
+          grades={grades}
+          enrollments={enrollments}
+          allUsers={allUsers}
+          assessments={assessments}
+        />
       )}
 
       {/* TAB 1: Assessment Builder & Bank */}
@@ -1671,6 +1916,85 @@ export const AssessmentStudioView: React.FC<
                 ))}
               </div>
             </div>
+          </div>
+
+          {/* Google Sheets Gradebook Export & Sheet Inspector */}
+          <div className="mt-6 border-t border-slate-100 pt-5 dark:border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                  Google Sheets Gradebook Sync &amp; Inspector
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Export current class grades to a live Google Sheet or preview an existing spreadsheet directly inside EduPulse.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={sheetsBusy}
+                  onClick={() => void handlePickAndPreviewGoogleSheet()}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-white/15 dark:bg-white/5 dark:text-slate-200"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-teal-600" />
+                  <span>Inspect Google Sheet</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={sheetsBusy}
+                  onClick={handleExportGradebookToSheets}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${palette.primaryBg}`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>{sheetsBusy ? 'Syncing Sheet...' : 'Export Gradebook to Google Sheets'}</span>
+                </button>
+              </div>
+            </div>
+
+            {exportedSheet && (
+              <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+                <span>
+                  Created Sheet: <strong>{exportedSheet.title}</strong>
+                </span>
+                <a
+                  href={exportedSheet.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-bold underline"
+                >
+                  <span>Open Google Sheet</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            )}
+
+            {previewSheet && (
+              <div className="mt-3 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                <div className="bg-slate-50 px-3 py-2 text-xs font-bold text-slate-800 dark:bg-slate-800/70 dark:text-slate-100">
+                  {previewSheet.title}
+                </div>
+                <table className="w-full text-left text-[11px]">
+                  <tbody>
+                    {previewSheet.values.slice(0, 15).map((row, rIdx) => (
+                      <tr
+                        key={rIdx}
+                        className={
+                          rIdx === 0
+                            ? 'border-b border-slate-200 bg-slate-100/70 font-semibold dark:border-slate-700 dark:bg-slate-800'
+                            : 'border-b border-slate-100 dark:border-slate-800'
+                        }
+                      >
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx} className="px-3 py-1.5 text-slate-700 dark:text-slate-300">
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

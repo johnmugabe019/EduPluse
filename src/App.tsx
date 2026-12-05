@@ -9,11 +9,20 @@ import {
   subscribeSchoolAuth,
   testFirestoreConnection,
 } from './lib/firebase';
-import { BrandLogo, EDUPULSE_LOGO_SRC } from './lib/branding';
 import { ensureSchoolUserProfile } from './lib/firestoreService';
 import { detectAccountIdentity } from './lib/policyEngine';
+import {
+  isConnectivityOrServerFailure,
+  reportPortalError,
+  setAuthVerificationPending,
+  setBrowserOfflineState,
+} from './lib/portalActivityBus';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PortalShell } from './components/PortalShell';
+import {
+  EduPulseVideoLoaderOverlay,
+  GlobalPortalErrorOverlay,
+} from './components/PortalStatusOverlays';
 import { LegalDocumentContent, PublicPages, PublicPageView } from './components/PublicPages';
 import { UserProfile } from './types/academic';
 
@@ -85,7 +94,8 @@ function AppRoot() {
     let disposed = false;
     let authRunSeq = 0;
 
-    testFirestoreConnection().catch(() => {});
+    const initialConnectionReady = testFirestoreConnection().catch(() => ({ ok: false }));
+    setAuthVerificationPending(true, 'Verifying your partner school session & role...');
 
     const unsub = subscribeSchoolAuth(
       async (authUser) => {
@@ -94,10 +104,16 @@ function AppRoot() {
           if (!disposed) {
             setUserProfile(null);
             setAuthReady(true);
+            setAuthVerificationPending(false);
           }
           return;
         }
         try {
+          if (!disposed) {
+            setAuthVerificationPending(true, 'Authenticating your EduPulse role & campus profile...');
+          }
+          await initialConnectionReady;
+          if (disposed || authRunSeq !== runId) return;
           const profile = await ensureSchoolUserProfile(authUser);
           if (disposed || authRunSeq !== runId) return;
           setUserProfile(profile);
@@ -107,11 +123,21 @@ function AppRoot() {
           }
         } catch (err: unknown) {
           if (disposed || authRunSeq !== runId) return;
-          setDomainError(
+          const errMessage =
             err instanceof Error
               ? err.message
-              : 'Unable to load your EduPulse school profile. Please try again.'
-          );
+              : 'Unable to load your EduPulse school profile. Please try again.';
+          setDomainError(errMessage);
+          if (isConnectivityOrServerFailure(err)) {
+            reportPortalError({
+              title: 'Sign-In Verification Interrupted',
+              message: errMessage,
+              code: 'AUTH_VERIFY_ERR',
+              category: 'NETWORK',
+              source: 'Role Authenticator',
+              onRetry: () => window.location.reload(),
+            });
+          }
           await logoutSchoolSession();
           if (!disposed && authRunSeq === runId) {
             setUserProfile(null);
@@ -119,6 +145,7 @@ function AppRoot() {
         } finally {
           if (!disposed && authRunSeq === runId) {
             setAuthReady(true);
+            setAuthVerificationPending(false);
           }
         }
       },
@@ -129,12 +156,14 @@ function AppRoot() {
           navigatePublic('login');
           setUserProfile(null);
           setAuthReady(true);
+          setAuthVerificationPending(false);
         }
       }
     );
 
     return () => {
       disposed = true;
+      setAuthVerificationPending(false);
       unsub();
     };
   }, []);
@@ -171,25 +200,12 @@ function AppRoot() {
 
   if (!authReady && !isDirectLegalPath(publicView) && publicView !== 'help') {
     return (
-      <div className="glass-canvas hero-grid-bg flex min-h-screen items-center justify-center p-6">
-        <div className="glass-card flex w-full max-w-sm flex-col items-center gap-4 px-8 py-8 text-center">
-          <BrandLogo
-            src={EDUPULSE_LOGO_SRC}
-            alt="EduPulse Inter-School Logo"
-            className="h-14 w-28 rounded-xl border border-slate-200 bg-white p-1.5 object-contain shadow-xs dark:border-slate-700"
-          />
-          <div>
-            <div className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
-              Preparing EduPulse
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              Verifying your partner school session and policy settings
-            </p>
-          </div>
-          <div className="h-1.5 w-36 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-            <div className="h-full w-1/2 rounded-full bg-blue-700 motion-safe:animate-[pulse_1.4s_ease-in-out_infinite] dark:bg-blue-500" />
-          </div>
-        </div>
+      <div className="glass-canvas hero-grid-bg min-h-screen">
+        <EduPulseVideoLoaderOverlay
+          forceVisible
+          label="Verifying EduPulse Session & Role"
+          subtitle="Collecting your verified identity, campus domain, and active role permissions..."
+        />
       </div>
     );
   }
@@ -280,12 +296,40 @@ export default function App() {
 
   useEffect(() => {
     const onQuota = () => setQuotaBannerVisible(true);
+    const onOffline = () => setBrowserOfflineState(true);
+    const onOnline = () => setBrowserOfflineState(false);
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || '');
+      if (/ResizeObserver|WebSocket|vite|hmr/i.test(msg)) return;
+      if (isConnectivityOrServerFailure(reason)) {
+        reportPortalError({
+          title: 'Network or Campus Service Error',
+          message:
+            msg ||
+            'A connection interruption occurred while reaching EduPulse services. Check Wi-Fi or contact Campus IT Support.',
+          code: 'NET_REJECT',
+          category: 'NETWORK',
+          source: 'Portal Network Monitor',
+        });
+      }
+    };
     window.addEventListener('gmp-quota-exceeded', onQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', onQuota);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
   }, []);
 
   return (
     <ErrorBoundary>
+      <EduPulseVideoLoaderOverlay />
+      <GlobalPortalErrorOverlay />
       {quotaBannerVisible && (
         <div
           role="alert"

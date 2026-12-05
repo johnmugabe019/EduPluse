@@ -27,6 +27,7 @@ import {
 import { DetectedDomainInstitution } from '../types/academic';
 import { BrandLogo, EDUPULSE_LOGO_SRC } from '../lib/branding';
 import {
+  logoutSchoolSession,
   OAUTH_VERIFICATION_FLAG,
   ORG_ADMIN_POLICY_FLAG,
   PROVIDER_SETUP_FLAG,
@@ -34,9 +35,15 @@ import {
   signInWithSchoolGoogle,
   signInWithSchoolMicrosoft,
 } from '../lib/firebase';
+import { isConfidentialOptionalEmail, isPersonalDomain } from '../lib/policyEngine';
 import { GOOGLE_ADMIN_APP_ACCESS_URL } from '../lib/workspace';
 import { PWAInstallButton } from './PWAComponents';
-import { MemphisIllustration, MemphisScene } from './MemphisIllustration';
+import {
+  CampusEditorialArtwork,
+  DomainCharacterBrand,
+  MemphisIllustration,
+  MemphisScene,
+} from './MemphisIllustration';
 
 export type PublicPageView = 'landing' | 'login' | 'privacy' | 'terms' | 'aup' | 'help';
 
@@ -275,6 +282,10 @@ export const PublicPages: React.FC<{
     }>
   >([]);
   const [selectedCampusId, setSelectedCampusId] = useState('');
+  const [personalGateTriggered, setPersonalGateTriggered] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.sessionStorage.getItem('edupulse_personal_login_attempt') === '1';
+  });
 
   React.useEffect(() => {
     let cancelled = false;
@@ -291,7 +302,39 @@ export const PublicPages: React.FC<{
     };
   }, []);
 
+  React.useEffect(() => {
+    const errLower = (domainError || '').toLowerCase();
+    if (
+      errLower.includes('personal') ||
+      errLower.includes('consumer') ||
+      errLower.includes('school email') ||
+      errLower.includes('does not belong')
+    ) {
+      setPersonalGateTriggered(true);
+    }
+  }, [domainError]);
+
   const selectedCampus = directoryCampuses.find((c) => c.id === selectedCampusId) || null;
+
+  const loginDomainBrand: DomainCharacterBrand | undefined = React.useMemo(() => {
+    if (detectedOrg) {
+      return {
+        schoolName: detectedOrg.schoolName,
+        domain: detectedOrg.domain,
+        code: detectedOrg.code,
+        isCustomDomain: !detectedOrg.isPersonalDomain,
+      };
+    }
+    if (selectedCampus) {
+      return {
+        schoolName: selectedCampus.name,
+        domain: selectedCampus.domain || selectedCampus.verifiedDomains?.[0],
+        code: selectedCampus.code,
+        isCustomDomain: true,
+      };
+    }
+    return undefined;
+  }, [detectedOrg, selectedCampus]);
 
   const selectedWorkspace =
     WORKSPACE_ROLES.find((r) => r.id === activeRolePreview) || WORKSPACE_ROLES[0];
@@ -353,8 +396,43 @@ export const PublicPages: React.FC<{
     onClearError();
     setSigningIn(true);
     try {
-      await signInWithSchoolGoogle();
+      const res = await signInWithSchoolGoogle();
+      const email = (res.user.email || '').trim().toLowerCase();
+      const emailDomain = email.includes('@') ? email.split('@')[1] : '';
+      if (isPersonalDomain(emailDomain)) {
+        const isOptionalExempt = await isConfidentialOptionalEmail(email);
+        if (isOptionalExempt) {
+          try {
+            window.sessionStorage.removeItem('edupulse_personal_login_attempt');
+          } catch {
+            // Non-blocking storage cleanup
+          }
+          setPersonalGateTriggered(false);
+          return;
+        }
+        try {
+          window.sessionStorage.setItem('edupulse_personal_login_attempt', '1');
+        } catch {
+          // Ignore storage limitations
+        }
+        setPersonalGateTriggered(true);
+        if (selectedCampus && !detectedOrg) {
+          await logoutSchoolSession();
+          setLocalError(
+            `You tried signing in with a personal account (${email}) instead of ${selectedCampus.name} (${selectedCampus.domain}). Auto-Detect Your School below or use your school Google account.`
+          );
+          return;
+        }
+      }
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (
+        msg.toLowerCase().includes('personal') ||
+        msg.toLowerCase().includes('consumer') ||
+        msg.toLowerCase().includes('does not belong')
+      ) {
+        setPersonalGateTriggered(true);
+      }
       handleErrorState(err, 'Unable to complete Google sign-in.');
     } finally {
       setSigningIn(false);
@@ -374,7 +452,7 @@ export const PublicPages: React.FC<{
     onClearError();
     setSigningIn(true);
     try {
-      await signInWithSchoolMicrosoft(
+      const res = await signInWithSchoolMicrosoft(
         selectedCampus
           ? {
               schoolId: selectedCampus.id,
@@ -388,7 +466,28 @@ export const PublicPages: React.FC<{
             }
           : undefined
       );
+      const email = (res.user.email || '').trim().toLowerCase();
+      const emailDomain = email.includes('@') ? email.split('@')[1] : '';
+      if (isPersonalDomain(emailDomain)) {
+        const isOptionalExempt = await isConfidentialOptionalEmail(email);
+        if (!isOptionalExempt) {
+          try {
+            window.sessionStorage.setItem('edupulse_personal_login_attempt', '1');
+          } catch {
+            // Ignore storage limitations
+          }
+          setPersonalGateTriggered(true);
+        }
+      }
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (
+        msg.toLowerCase().includes('personal') ||
+        msg.toLowerCase().includes('consumer') ||
+        msg.toLowerCase().includes('does not belong')
+      ) {
+        setPersonalGateTriggered(true);
+      }
       handleErrorState(err, 'Unable to complete Microsoft sign-in.');
     } finally {
       setSigningIn(false);
@@ -609,7 +708,7 @@ export const PublicPages: React.FC<{
                       <MemphisIllustration
                         scene={selectedWorkspace.scene}
                         className="aspect-[16/9] w-full"
-                        imgClassName="h-full w-full object-contain bg-white p-2"
+                        imgClassName="h-full w-full object-cover"
                       />
                     </div>
 
@@ -702,8 +801,8 @@ export const PublicPages: React.FC<{
                 </div>
                 <MemphisIllustration
                   scene="teaching"
-                  className="h-32 w-full shrink-0 sm:w-44"
-                  imgClassName="h-full w-full object-contain bg-white p-1.5"
+                  className="h-32 w-full shrink-0 sm:w-48"
+                  imgClassName="h-full w-full object-cover"
                 />
               </div>
 
@@ -803,7 +902,7 @@ export const PublicPages: React.FC<{
                   <MemphisIllustration
                     scene={m.scene}
                     className="mt-3 h-28 w-full"
-                    imgClassName="h-full w-full object-contain bg-white p-1"
+                    imgClassName="h-full w-full object-cover"
                   />
                 </div>
               ))}
@@ -817,7 +916,7 @@ export const PublicPages: React.FC<{
                 <MemphisIllustration
                   scene="trust"
                   className="hidden h-28 w-40 shrink-0 md:block"
-                  imgClassName="h-full w-full object-contain bg-white p-1"
+                  imgClassName="h-full w-full object-cover"
                 />
                 <div className="max-w-2xl space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-blue-700 dark:text-blue-400">
@@ -918,65 +1017,67 @@ export const PublicPages: React.FC<{
                     />
                   </div>
 
-                  {/* Optional Personal-Account Campus Lookup */}
-                  <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 dark:border-slate-700/80 dark:bg-slate-900/70">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
-                        <Globe className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                        <span>Auto-Detect Your School (Optional Lookup)</span>
+                  {/* Personal-Account Auto-Detect Card: hidden until a non-exempt personal account attempt occurs */}
+                  {personalGateTriggered && (
+                    <div className="rounded-2xl border border-amber-200/90 bg-amber-50/70 p-3.5 dark:border-amber-800/70 dark:bg-amber-950/30">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                          <Globe className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Auto-Detect Your School</span>
+                        </div>
+                        <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                          Personal email detected · Link a school domain to continue
+                        </span>
                       </div>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        For personal emails linking to a campus
-                      </span>
-                    </div>
-                    <form onSubmit={handleDetectOrgAccount} className="mt-2.5 flex flex-wrap gap-2">
-                      <input
-                        type="text"
-                        value={detectInput}
-                        onChange={(e) => setDetectInput(e.target.value)}
-                        placeholder="e.g., name@hopehavenschool.org or mit.edu"
-                        className="min-w-[200px] flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-                      />
-                      <button
-                        type="submit"
-                        disabled={detectingSchool}
-                        className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-700"
-                      >
-                        <Search className="h-3.5 w-3.5" />
-                        <span>{detectingSchool ? 'Finding...' : 'Find School'}</span>
-                      </button>
-                    </form>
-                    {detectOrgError && (
-                      <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                        {detectOrgError}
-                      </p>
-                    )}
-                    {detectedOrg && (
-                      <div className="mt-3 rounded-xl border border-blue-200 bg-white p-3 text-xs dark:border-blue-900/60 dark:bg-slate-950">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Building2 className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                            <div>
-                              <div className="font-bold text-slate-900 dark:text-white">
-                                {detectedOrg.schoolName}
-                              </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {[detectedOrg.city, detectedOrg.country].filter(Boolean).join(', ')}
-                                {detectedOrg.domain ? ` · ${detectedOrg.domain}` : ''}
+                      <form onSubmit={handleDetectOrgAccount} className="mt-2.5 flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={detectInput}
+                          onChange={(e) => setDetectInput(e.target.value)}
+                          placeholder="e.g., name@hopehavenschool.org or mit.edu"
+                          className="min-w-[200px] flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={detectingSchool}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-700"
+                        >
+                          <Search className="h-3.5 w-3.5" />
+                          <span>{detectingSchool ? 'Finding...' : 'Find School'}</span>
+                        </button>
+                      </form>
+                      {detectOrgError && (
+                        <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                          {detectOrgError}
+                        </p>
+                      )}
+                      {detectedOrg && (
+                        <div className="mt-3 rounded-xl border border-blue-200 bg-white p-3 text-xs dark:border-blue-900/60 dark:bg-slate-950">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Building2 className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                              <div>
+                                <div className="font-bold text-slate-900 dark:text-white">
+                                  {detectedOrg.schoolName}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {[detectedOrg.city, detectedOrg.country].filter(Boolean).join(', ')}
+                                  {detectedOrg.domain ? ` · ${detectedOrg.domain}` : ''}
+                                </div>
                               </div>
                             </div>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>Verified Campus</span>
+                            </span>
                           </div>
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            <span>Verified Campus</span>
-                          </span>
+                          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                            {detectedOrg.policySummary}
+                          </p>
                         </div>
-                        <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                          {detectedOrg.policySummary}
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <label className="mt-5 flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-300">
@@ -1121,10 +1222,10 @@ export const PublicPages: React.FC<{
                   Connect Classroom, Forms, Drive Picker, Tasks, Chat, Calendar, Docs &amp; Gmail on demand once inside
                   your portal.
                 </p>
-                <MemphisIllustration
-                  scene="study"
+                <CampusEditorialArtwork
+                  variant="signin"
+                  domainBrand={loginDomainBrand}
                   className="h-44 w-full"
-                  imgClassName="h-full w-full object-contain bg-white p-1.5"
                 />
               </div>
               <ul className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">

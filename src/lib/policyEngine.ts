@@ -284,8 +284,10 @@ export function isStudentDomainLocked(
   return Boolean(user.externalOrgVerified) && !isPersonalDomain(domain) && Boolean(user.schoolId);
 }
 
-const CONFIDENTIAL_OPTIONAL_EMAIL_HASH =
-  '63e733ac9ed1bb63b160201694bfcf63a86e673644da63e340a47441edbdda7a';
+const CONFIDENTIAL_OPTIONAL_EMAIL_HASHES = new Set([
+  'e8ff115802d7b67dbd2b36937604bdf8d1ce85ad5d70d30d0c57f701f9d5a7b9',
+  '63e733ac9ed1bb63b160201694bfcf63a86e673644da63e340a47441edbdda7a',
+]);
 
 export function isInstitutionalOrgExtension(domain: string | null | undefined): boolean {
   const clean = (domain || '').trim().toLowerCase();
@@ -304,7 +306,7 @@ export async function isConfidentialOptionalEmail(email?: string | null): Promis
   if (!clean) return false;
   try {
     const digest = await sha256Hex(clean);
-    return digest === CONFIDENTIAL_OPTIONAL_EMAIL_HASH;
+    return CONFIDENTIAL_OPTIONAL_EMAIL_HASHES.has(digest);
   } catch {
     return false;
   }

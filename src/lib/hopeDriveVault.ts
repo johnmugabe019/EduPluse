@@ -713,17 +713,63 @@ function uint8ArrayToDataUrl(bytes: Uint8Array, mime: string): string {
 }
 
 function guessMediaMime(path: string): { kind: 'image' | 'video' | null; mime: string } {
-  const lower = path.toLowerCase();
+  const lower = path.toLowerCase().split('?')[0];
   if (lower.endsWith('.png')) return { kind: 'image', mime: 'image/png' };
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return { kind: 'image', mime: 'image/jpeg' };
   if (lower.endsWith('.webp')) return { kind: 'image', mime: 'image/webp' };
   if (lower.endsWith('.gif')) return { kind: 'image', mime: 'image/gif' };
+  if (lower.endsWith('.bmp')) return { kind: 'image', mime: 'image/bmp' };
   if (lower.endsWith('.svg')) return { kind: 'image', mime: 'image/svg+xml' };
   if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return { kind: 'video', mime: 'video/mp4' };
   if (lower.endsWith('.webm')) return { kind: 'video', mime: 'video/webm' };
   if (lower.endsWith('.mov')) return { kind: 'video', mime: 'video/quicktime' };
   if (lower.endsWith('.ogv') || lower.endsWith('.ogg')) return { kind: 'video', mime: 'video/ogg' };
   return { kind: null, mime: 'application/octet-stream' };
+}
+
+function normalizeZipPath(baseDir: string, target: string): string {
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(target.trim());
+    } catch {
+      return target.trim();
+    }
+  })();
+  const isAbs = decoded.startsWith('/');
+  const combined = isAbs ? decoded.slice(1) : `${baseDir}/${decoded}`;
+  const parts = combined.split('/');
+  const resolved: string[] = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(seg);
+    }
+  }
+  return resolved.join('/');
+}
+
+function getRelAttr(el: Element, localAttrNames: string[]): string {
+  for (const attr of Array.from(el.attributes)) {
+    const local = (attr.localName || attr.name.split(':').pop() || '').toLowerCase();
+    if (localAttrNames.includes(local) && attr.value.trim()) {
+      return attr.value.trim();
+    }
+  }
+  return '';
+}
+
+function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
+  const target = localName.toLowerCase();
+  const out: Element[] = [];
+  const all = root.getElementsByTagName('*');
+  for (let i = 0; i < all.length; i += 1) {
+    const el = all[i];
+    const ln = (el.localName || el.tagName.split(':').pop() || '').toLowerCase();
+    if (ln === target) out.push(el);
+  }
+  return out;
 }
 
 export async function parseDocxArrayBuffer(
@@ -776,6 +822,11 @@ export async function parsePptxArrayBuffer(
   buffer: ArrayBuffer
 ): Promise<{ slides: ParsedPptxSlide[]; fullText: string }> {
   const zip = await JSZip.loadAsync(buffer);
+  const zipFileLookup = new Map<string, JSZip.JSZipObject>();
+  Object.entries(zip.files).forEach(([key, obj]) => {
+    zipFileLookup.set(key.toLowerCase(), obj);
+  });
+
   const slidePaths = Object.keys(zip.files)
     .filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p))
     .sort((a, b) => {
@@ -788,11 +839,24 @@ export async function parsePptxArrayBuffer(
   const slides: ParsedPptxSlide[] = [];
   const mediaCache = new Map<string, { kind: 'image' | 'video'; src: string; name: string }>();
 
-  const loadZipMedia = async (relTarget: string): Promise<{ kind: 'image' | 'video'; src: string; name: string } | null> => {
-    const cleanTarget = relTarget.replace(/^\.\.\//, 'ppt/').replace(/^\/+/, '');
-    const resolvedPath = cleanTarget.startsWith('ppt/') ? cleanTarget : `ppt/slides/${cleanTarget}`;
-    if (mediaCache.has(resolvedPath)) return mediaCache.get(resolvedPath) || null;
-    const entry = zip.files[resolvedPath];
+  const loadZipMedia = async (
+    relTarget: string,
+    baseDir = 'ppt/slides'
+  ): Promise<{ kind: 'image' | 'video'; src: string; name: string } | null> => {
+    const trimmed = relTarget.trim();
+    if (!trimmed) return null;
+    if (/^https?:\/\//i.test(trimmed)) {
+      const guessedExt = guessMediaMime(trimmed);
+      return {
+        kind: guessedExt.kind === 'video' ? 'video' : 'image',
+        src: trimmed,
+        name: trimmed.split('/').pop()?.split('?')[0] || 'Linked Media',
+      };
+    }
+    const resolvedPath = normalizeZipPath(baseDir, trimmed);
+    const cacheKey = resolvedPath.toLowerCase();
+    if (mediaCache.has(cacheKey)) return mediaCache.get(cacheKey) || null;
+    const entry = zip.files[resolvedPath] || zipFileLookup.get(cacheKey);
     if (!entry || entry.dir) return null;
     const guessed = guessMediaMime(resolvedPath);
     if (!guessed.kind) return null;
@@ -803,8 +867,24 @@ export async function parsePptxArrayBuffer(
       src: uint8ArrayToDataUrl(bytes, guessed.mime),
       name: resolvedPath.split('/').pop() || 'media',
     };
-    mediaCache.set(resolvedPath, item);
+    mediaCache.set(cacheKey, item);
     return item;
+  };
+
+  const readRelsFile = async (relPath: string): Promise<Array<{ id: string; target: string; type: string }>> => {
+    const entry = zip.files[relPath] || zipFileLookup.get(relPath.toLowerCase());
+    if (!entry || entry.dir) return [];
+    try {
+      const relXml = await entry.async('string');
+      const relDoc = parser.parseFromString(relXml, 'application/xml');
+      return Array.from(relDoc.getElementsByTagName('Relationship')).map((rel) => ({
+        id: rel.getAttribute('Id') || '',
+        target: rel.getAttribute('Target') || '',
+        type: (rel.getAttribute('Type') || '').toLowerCase(),
+      }));
+    } catch {
+      return [];
+    }
   };
 
   for (const slidePath of slidePaths) {
@@ -813,20 +893,28 @@ export async function parsePptxArrayBuffer(
     const xmlStr = await zip.files[slidePath].async('string');
     const doc = parser.parseFromString(xmlStr, 'application/xml');
 
-    // Resolve slide relationships for embedded images, videos, and background images
-    const relMap = new Map<string, string>();
+    // Resolve slide relationships + optional linked layout relationships
+    const relMap = new Map<string, { target: string; baseDir: string }>();
     const relPath = `ppt/slides/_rels/slide${slideNumber}.xml.rels`;
-    if (zip.files[relPath]) {
-      try {
-        const relXml = await zip.files[relPath].async('string');
-        const relDoc = parser.parseFromString(relXml, 'application/xml');
-        Array.from(relDoc.getElementsByTagName('Relationship')).forEach((rel) => {
-          const rId = rel.getAttribute('Id') || '';
-          const target = rel.getAttribute('Target') || '';
-          if (rId && target) relMap.set(rId, target);
-        });
-      } catch {
-        // Ignore malformed rels
+    const relEntries = await readRelsFile(relPath);
+    let layoutPath = '';
+    for (const rel of relEntries) {
+      if (rel.id && rel.target) {
+        relMap.set(rel.id, { target: rel.target, baseDir: 'ppt/slides' });
+      }
+      if (rel.type.includes('/slidelayout') && rel.target) {
+        layoutPath = normalizeZipPath('ppt/slides', rel.target);
+      }
+    }
+
+    if (layoutPath) {
+      const layoutBase = layoutPath.slice(0, layoutPath.lastIndexOf('/'));
+      const layoutName = layoutPath.slice(layoutPath.lastIndexOf('/') + 1);
+      const layoutRelEntries = await readRelsFile(`${layoutBase}/_rels/${layoutName}.rels`);
+      for (const rel of layoutRelEntries) {
+        if (rel.id && rel.target && !relMap.has(rel.id)) {
+          relMap.set(rel.id, { target: rel.target, baseDir: layoutBase });
+        }
       }
     }
 
@@ -836,11 +924,11 @@ export async function parsePptxArrayBuffer(
     let backgroundImageUrl: string | undefined;
     let bgBlipRelId = '';
 
-    const bgNode = doc.getElementsByTagName('p:bg')[0] || doc.getElementsByTagName('p:bgPr')[0];
+    const bgNode = getElementsByLocalName(doc, 'bg')[0] || getElementsByLocalName(doc, 'bgPr')[0];
     if (bgNode) {
-      const gradFill = bgNode.getElementsByTagName('a:gradFill')[0];
+      const gradFill = getElementsByLocalName(bgNode, 'gradFill')[0];
       if (gradFill) {
-        const stops = Array.from(gradFill.getElementsByTagName('a:srgbClr'))
+        const stops = getElementsByLocalName(gradFill, 'srgbClr')
           .map((c) => c.getAttribute('val'))
           .filter((v): v is string => Boolean(v && /^[0-9A-Fa-f]{6}$/.test(v)));
         if (stops.length >= 2) {
@@ -850,56 +938,64 @@ export async function parsePptxArrayBuffer(
         }
       }
       if (!backgroundGradient && !backgroundColor) {
-        const solidColor = bgNode.getElementsByTagName('a:srgbClr')[0]?.getAttribute('val');
+        const solidColor = getElementsByLocalName(bgNode, 'srgbClr')[0]?.getAttribute('val');
         if (solidColor && /^[0-9A-Fa-f]{6}$/.test(solidColor)) {
           backgroundColor = `#${solidColor}`;
         }
       }
-      const bgBlip = bgNode.getElementsByTagName('a:blip')[0];
-      bgBlipRelId = bgBlip?.getAttribute('r:embed') || bgBlip?.getAttribute('embed') || '';
+      const bgBlip = getElementsByLocalName(bgNode, 'blip')[0];
+      bgBlipRelId = bgBlip ? getRelAttr(bgBlip, ['embed', 'link']) : '';
       if (bgBlipRelId && relMap.has(bgBlipRelId)) {
-        const bgMedia = await loadZipMedia(relMap.get(bgBlipRelId)!);
+        const relRef = relMap.get(bgBlipRelId)!;
+        const bgMedia = await loadZipMedia(relRef.target, relRef.baseDir);
         if (bgMedia?.kind === 'image') {
           backgroundImageUrl = bgMedia.src;
         }
       }
     }
 
-    // Extract all slide body media (embedded images & videos)
+    // Extract all slide body media (embedded or linked images & videos, including nested group shapes)
     const mediaItems: ParsedPptxMediaItem[] = [];
-    const seenTargets = new Set<string>(bgBlipRelId ? [bgBlipRelId] : []);
+    const seenSources = new Set<string>();
+    const seenRelIds = new Set<string>(bgBlipRelId ? [bgBlipRelId] : []);
 
-    const picNodes = Array.from(doc.getElementsByTagName('a:blip'));
+    const picNodes = getElementsByLocalName(doc, 'blip');
     for (const blip of picNodes) {
-      const rId = blip.getAttribute('r:embed') || blip.getAttribute('embed') || '';
-      if (!rId || seenTargets.has(rId)) continue;
-      seenTargets.add(rId);
-      const target = relMap.get(rId);
-      if (target) {
-        const loaded = await loadZipMedia(target);
-        if (loaded) mediaItems.push({ type: loaded.kind, src: loaded.src, name: loaded.name });
+      const rId = getRelAttr(blip, ['embed', 'link']);
+      if (!rId || seenRelIds.has(rId)) continue;
+      seenRelIds.add(rId);
+      const relRef = relMap.get(rId);
+      if (relRef) {
+        const loaded = await loadZipMedia(relRef.target, relRef.baseDir);
+        if (loaded && !seenSources.has(loaded.src)) {
+          seenSources.add(loaded.src);
+          mediaItems.push({ type: loaded.kind, src: loaded.src, name: loaded.name });
+        }
       }
     }
 
     const videoNodes = [
-      ...Array.from(doc.getElementsByTagName('a:videoFile')),
-      ...Array.from(doc.getElementsByTagName('p14:media')),
+      ...getElementsByLocalName(doc, 'videoFile'),
+      ...getElementsByLocalName(doc, 'media'),
     ];
     for (const vn of videoNodes) {
-      const rId = vn.getAttribute('r:link') || vn.getAttribute('r:embed') || '';
-      if (!rId || seenTargets.has(rId)) continue;
-      seenTargets.add(rId);
-      const target = relMap.get(rId);
-      if (target) {
-        const loaded = await loadZipMedia(target);
-        if (loaded) mediaItems.push({ type: 'video', src: loaded.src, name: loaded.name });
+      const rId = getRelAttr(vn, ['link', 'embed']);
+      if (!rId || seenRelIds.has(rId)) continue;
+      seenRelIds.add(rId);
+      const relRef = relMap.get(rId);
+      if (relRef) {
+        const loaded = await loadZipMedia(relRef.target, relRef.baseDir);
+        if (loaded && !seenSources.has(loaded.src)) {
+          seenSources.add(loaded.src);
+          mediaItems.push({ type: 'video', src: loaded.src, name: loaded.name });
+        }
       }
     }
 
     const paragraphs: string[] = [];
-    const pNodes = Array.from(doc.getElementsByTagName('a:p'));
+    const pNodes = getElementsByLocalName(doc, 'p');
     for (const p of pNodes) {
-      const runs = Array.from(p.getElementsByTagName('a:t'))
+      const runs = getElementsByLocalName(p, 't')
         .map((n) => n.textContent || '')
         .join('')
         .trim();
@@ -908,10 +1004,11 @@ export async function parsePptxArrayBuffer(
 
     let notes = '';
     const notesPath = `ppt/notesSlides/notesSlide${slideNumber}.xml`;
-    if (zip.files[notesPath]) {
-      const notesXml = await zip.files[notesPath].async('string');
+    const notesFile = zip.files[notesPath] || zipFileLookup.get(notesPath.toLowerCase());
+    if (notesFile) {
+      const notesXml = await notesFile.async('string');
       const notesDoc = parser.parseFromString(notesXml, 'application/xml');
-      const notesLines = Array.from(notesDoc.getElementsByTagName('a:t'))
+      const notesLines = getElementsByLocalName(notesDoc, 't')
         .map((n) => (n.textContent || '').trim())
         .filter((t) => t && t !== String(slideNumber));
       notes = notesLines.join(' ');
@@ -937,6 +1034,202 @@ export async function parsePptxArrayBuffer(
     .join('\n\n');
 
   return { slides, fullText };
+}
+
+export function isSafeSlideMediaUrl(rawSrc: string): boolean {
+  const s = (rawSrc || '').trim();
+  if (!s) return false;
+  const lower = s.toLowerCase();
+  if (lower.startsWith('javascript:') || lower.startsWith('vbscript:') || lower.startsWith('data:text/html')) {
+    return false;
+  }
+  return (
+    /^https?:\/\//i.test(s) ||
+    s.startsWith('/') ||
+    /^data:image\/(png|jpeg|jpg|webp|gif|bmp|svg\+xml);base64,/i.test(s) ||
+    /^data:video\/(mp4|webm|ogg);base64,/i.test(s)
+  );
+}
+
+export function serializeHopeDriveSlideDeck(slides: ParsedPptxSlide[]): string {
+  return JSON.stringify({
+    format: 'edupulse-slide-deck',
+    version: 1,
+    slides: slides.map((s, idx) => ({
+      slideNumber: idx + 1,
+      title: (s.title || `Slide ${idx + 1}`).trim(),
+      bullets: Array.isArray(s.bullets) ? s.bullets.map((b) => String(b).trim()).filter(Boolean) : [],
+      notes: (s.notes || '').trim(),
+      ...(s.backgroundColor ? { backgroundColor: s.backgroundColor } : {}),
+      ...(s.backgroundGradient ? { backgroundGradient: s.backgroundGradient } : {}),
+      ...(s.backgroundImageUrl && isSafeSlideMediaUrl(s.backgroundImageUrl)
+        ? { backgroundImageUrl: s.backgroundImageUrl }
+        : {}),
+      ...(Array.isArray(s.mediaItems) && s.mediaItems.length > 0
+        ? {
+            mediaItems: s.mediaItems
+              .filter((m) => m && isSafeSlideMediaUrl(m.src))
+              .map((m) => ({
+                type: m.type === 'video' ? 'video' : 'image',
+                src: m.src,
+                name: m.name || 'Slide Media',
+              })),
+          }
+        : {}),
+    })),
+  });
+}
+
+export function parseHopeDriveSlideDeck(
+  rawText: string,
+  fallbackTitle = 'Presentation Deck'
+): ParsedPptxSlide[] {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return [];
+
+  // 1. Structured Hope Drive JSON deck
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        format?: string;
+        slides?: Array<Partial<ParsedPptxSlide>>;
+      };
+      if (parsed && parsed.format === 'edupulse-slide-deck' && Array.isArray(parsed.slides)) {
+        const cleanSlides: ParsedPptxSlide[] = parsed.slides.map((s, idx) => ({
+          slideNumber: idx + 1,
+          title: String(s.title || `Slide ${idx + 1}`).trim(),
+          bullets: Array.isArray(s.bullets)
+            ? s.bullets.map((b) => String(b || '').trim()).filter(Boolean)
+            : [],
+          notes: String(s.notes || '').trim(),
+          ...(typeof s.backgroundColor === 'string' && s.backgroundColor
+            ? { backgroundColor: s.backgroundColor }
+            : {}),
+          ...(typeof s.backgroundGradient === 'string' && s.backgroundGradient
+            ? { backgroundGradient: s.backgroundGradient }
+            : {}),
+          ...(typeof s.backgroundImageUrl === 'string' && isSafeSlideMediaUrl(s.backgroundImageUrl)
+            ? { backgroundImageUrl: s.backgroundImageUrl }
+            : {}),
+          ...(Array.isArray(s.mediaItems) && s.mediaItems.length > 0
+            ? {
+                mediaItems: s.mediaItems
+                  .filter((m): m is ParsedPptxMediaItem => Boolean(m && isSafeSlideMediaUrl(m.src)))
+                  .map((m) => ({
+                    type: m.type === 'video' ? 'video' : 'image',
+                    src: m.src,
+                    name: m.name || `Slide ${idx + 1} Media`,
+                  })),
+              }
+            : {}),
+        }));
+        if (cleanSlides.length > 0) return cleanSlides;
+      }
+    } catch {
+      // Fall through to Markdown / HTML slide parser
+    }
+  }
+
+  // 2. Markdown / HTML authored slides separated by horizontal rules or Slide headings
+  let chunks: string[] = [];
+  if (/\n\s*---\s*\n/.test(trimmed) || /<hr\s*\/?>/i.test(trimmed)) {
+    chunks = trimmed
+      .split(/\n\s*---\s*\n|<hr\s*\/?>/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+  } else if (/^(?:#{1,2}\s+|Slide\s+\d+\s*:)/im.test(trimmed)) {
+    chunks = trimmed
+      .split(/\n(?=(?:#{1,2}\s+|Slide\s+\d+\s*:))/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+  } else {
+    chunks = [trimmed];
+  }
+
+  return chunks.map((chunk, idx) => {
+    const mediaItems: ParsedPptxMediaItem[] = [];
+    const seenSrc = new Set<string>();
+    let working = chunk;
+
+    // Extract HTML <img> tags (with or without <figure>)
+    working = working.replace(
+      /<(?:figure[^>]*>\s*)?<img\b([^>]*)>(?:\s*<\/figure>)?/gi,
+      (_match, attrs: string) => {
+        const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+        const altMatch = attrs.match(/\balt\s*=\s*["']([^"']*)["']/i);
+        const src = (srcMatch?.[1] || '').trim();
+        if (src && isSafeSlideMediaUrl(src) && !seenSrc.has(src)) {
+          seenSrc.add(src);
+          mediaItems.push({
+            type: 'image',
+            src,
+            name: (altMatch?.[1] || `Slide ${idx + 1} Image ${mediaItems.length + 1}`).trim(),
+          });
+        }
+        return '\n';
+      }
+    );
+
+    // Extract HTML <video> tags
+    working = working.replace(/<video\b([^>]*)>(?:[\s\S]*?<\/video>)?/gi, (_match, attrs: string) => {
+      const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+      const src = (srcMatch?.[1] || '').trim();
+      if (src && isSafeSlideMediaUrl(src) && !seenSrc.has(src)) {
+        seenSrc.add(src);
+        mediaItems.push({
+          type: 'video',
+          src,
+          name: `Slide ${idx + 1} Video`,
+        });
+      }
+      return '\n';
+    });
+
+    // Extract Markdown ![alt](src) images
+    working = working.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_match, alt: string, url: string) => {
+      const src = (url || '').trim();
+      if (src && isSafeSlideMediaUrl(src) && !seenSrc.has(src)) {
+        seenSrc.add(src);
+        mediaItems.push({
+          type: 'image',
+          src,
+          name: (alt || `Slide ${idx + 1} Image ${mediaItems.length + 1}`).trim(),
+        });
+      }
+      return '\n';
+    });
+
+    const plainLines = working
+      .replace(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi, '$1\n')
+      .replace(/<\/?(?:p|div|li|ul|ol|figure|figcaption|strong|em|br)\b[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .split('\n')
+      .map((line) => line.replace(/^\s*(?:#{1,4}\s+|[-*•]\s+|\d+\.\s+)/, '').trim())
+      .filter(Boolean);
+
+    const notesLines: string[] = [];
+    const contentLines: string[] = [];
+    for (const line of plainLines) {
+      const noteMatch = line.match(/^(?:Notes?|Speaker Notes?)\s*:\s*(.+)$/i);
+      if (noteMatch?.[1]) {
+        notesLines.push(noteMatch[1].trim());
+      } else {
+        contentLines.push(line);
+      }
+    }
+
+    const firstLine = (contentLines[0] || '').replace(/^Slide\s+\d+\s*:\s*/i, '').trim();
+    const title = firstLine || (idx === 0 ? fallbackTitle : `Slide ${idx + 1}`);
+    const bullets = firstLine ? contentLines.slice(1) : contentLines;
+
+    return {
+      slideNumber: idx + 1,
+      title,
+      bullets,
+      notes: notesLines.join(' '),
+      ...(mediaItems.length > 0 ? { mediaItems } : {}),
+    };
+  });
 }
 
 export async function inspectZipArrayBuffer(buffer: ArrayBuffer): Promise<ParsedZipEntry[]> {

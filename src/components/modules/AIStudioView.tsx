@@ -28,7 +28,14 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
-import { AICitation, callServerAI, callServerAIStream, connectWorkspaceScopes, db } from '../../lib/firebase';
+import {
+  AICitation,
+  callServerAI,
+  callServerAIStream,
+  connectWorkspaceScopes,
+  db,
+  testServerAIDiagnostics,
+} from '../../lib/firebase';
 import {
   createRecord,
   deleteRecord,
@@ -36,6 +43,7 @@ import {
   upsertGovernanceSettings,
 } from '../../lib/firestoreService';
 import { exportSvgAsPng, downloadTextFile } from '../../lib/exportUtils';
+import { optimizeScanImageDataUrl } from '../../lib/imageOptimizer';
 import { processDeviceFile } from '../../lib/fileUpload';
 import { todayIso } from '../../lib/holidays';
 import {
@@ -57,7 +65,8 @@ import {
   SchoolClass,
 } from '../../types/academic';
 import { ImageLightboxModal } from '../ImageLightboxModal';
-import { MemphisIllustration } from '../MemphisIllustration';
+import { CorporateMemphisCharacterScene, MemphisIllustration } from '../MemphisIllustration';
+import { isPersonalDomain } from '../../lib/policyEngine';
 
 type StudioTab = 'studio_text' | 'studio_diagram' | 'socratic_tutor' | 'teacher_assistant';
 
@@ -202,6 +211,8 @@ export const AIStudioView: React.FC<
   const [topResultTitle, setTopResultTitle] = useState('');
   const [topResultText, setTopResultText] = useState('');
   const [topResultSvg, setTopResultSvg] = useState('');
+  const [aiHealthBusy, setAiHealthBusy] = useState(false);
+  const [aiHealthNote, setAiHealthNote] = useState<string | null>(null);
 
   // Campus-wide Administrator AI Directives (systemSettings/governance.aiStudioDirectives)
   const [campusDirectives, setCampusDirectives] = useState('');
@@ -483,14 +494,15 @@ export const AIStudioView: React.FC<
         mimeType: processed.mimeType,
         url: processed.url || '',
       });
-      const inlineImg =
+      const rawInlineImg =
         processed.dataUrl?.startsWith('data:image/')
           ? processed.dataUrl
           : processed.url?.startsWith('data:image/')
           ? processed.url
           : '';
-      if (inlineImg) {
-        setAttachedImageDataUrl(inlineImg);
+      if (rawInlineImg) {
+        const compactImg = await optimizeScanImageDataUrl(rawInlineImg, { maxDim: 960, quality: 0.72 });
+        setAttachedImageDataUrl(compactImg);
       } else if (processed.mimeType && !processed.mimeType.startsWith('image/')) {
         setAttachedImageDataUrl('');
       }
@@ -507,8 +519,8 @@ export const AIStudioView: React.FC<
         notify(`Loaded "${processed.name}" from your device into AI reference context.`, 'success');
       } else {
         notify(
-          inlineImg
-            ? `Attached image "${processed.name}" for multimodal Gemini inspection.`
+          rawInlineImg
+            ? `Attached optimized image "${processed.name}" for fast multimodal Gemini scan.`
             : processed.driveFileId
             ? `Uploaded "${processed.name}" to Google Drive and attached to AI Studio.`
             : `Attached "${processed.name}" (${processed.sizeLabel}) from your device.`,
@@ -593,6 +605,10 @@ export const AIStudioView: React.FC<
           targetAudience: isAdmin ? 'Teachers & Staff' : 'Students',
           outputLength: 'concise',
           ...(attachedImageDataUrl ? { imageDataUrl: attachedImageDataUrl } : {}),
+        },
+        {
+          suppressGlobalVideo: true,
+          cacheTtlMs: attachedImageDataUrl ? 0 : 45_000,
         }
       );
       const cleanTitle = res.title || promptVal.slice(0, 72);
@@ -762,15 +778,28 @@ export const AIStudioView: React.FC<
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/ogg';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
+      const supportedMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? candidates.find((c) => MediaRecorder.isTypeSupported(c)) || ''
+          : '';
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
+      const effectiveMime = (recorder.mimeType || supportedMime || 'audio/mp4').split(';')[0];
       audioChunksRef.current = [];
       recorder.ondataavailable = (evt) => {
         if (evt.data.size > 0) audioChunksRef.current.push(evt.data);
       };
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
-        const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        const audioBlob = new Blob(audioChunksRef.current, { type: effectiveMime });
         if (audioBlob.size < 250) {
           notify('Recording too short. Hold and speak clearly, then tap Stop.', 'info');
           return;
@@ -786,7 +815,7 @@ export const AIStudioView: React.FC<
           const res = await callServerAI<{ text?: string }>('/api/ai/voice', {
             action: 'transcribe',
             audioDataUrl: dataUrl,
-            mimeType,
+            mimeType: effectiveMime,
           });
           if (res.text) {
             setTutorInput((prev) => (prev.trim() ? `${prev.trim()} ${res.text}` : res.text || ''));
@@ -1133,6 +1162,27 @@ export const AIStudioView: React.FC<
                 · {permissions.matchedSchool.name}
               </span>
             )}
+            <button
+              type="button"
+              disabled={aiHealthBusy}
+              onClick={async () => {
+                setAiHealthBusy(true);
+                try {
+                  const diag = await testServerAIDiagnostics();
+                  setAiHealthNote(`${diag.model} · ${diag.latencyMs}ms OK`);
+                  notify(`Live Gemini engine ready (${diag.latencyMs}ms).`, 'success');
+                } catch (err: unknown) {
+                  const msg = err instanceof Error ? err.message : 'Diagnostics failed.';
+                  setAiHealthNote(msg);
+                  notify(msg, 'error');
+                } finally {
+                  setAiHealthBusy(false);
+                }
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              {aiHealthBusy ? 'Checking AI...' : aiHealthNote || 'Run AI Diagnostics'}
+            </button>
           </div>
         </div>
 
@@ -1225,6 +1275,13 @@ export const AIStudioView: React.FC<
           </span>
         </div>
 
+        {topBusy && (
+          <div className="mt-3 space-y-1.5 rounded-xl border border-blue-200/80 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-200">
+            <span className="font-medium">Scanning context &amp; generating quick answer...</span>
+            <div className="scan-sweep-bar h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
+          </div>
+        )}
+
         {(topResultText || topResultSvg) && (
           <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-white/80 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-950/70">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1298,8 +1355,8 @@ export const AIStudioView: React.FC<
         <div className="flex items-center gap-4">
           <MemphisIllustration
             scene="teaching"
-            className="hidden h-20 w-28 shrink-0 md:block"
-            imgClassName="h-full w-full object-contain bg-white p-1"
+            className="hidden h-20 w-32 shrink-0 md:block"
+            imgClassName="h-full w-full object-cover"
           />
           <div>
             <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
@@ -1375,6 +1432,7 @@ export const AIStudioView: React.FC<
                 title="Preview attached image"
               >
                 <img src={attachedImageDataUrl} alt="Attached AI context" className="h-full w-full object-cover" />
+                {(topBusy || studioBusy || tutorBusy) && <span aria-hidden="true" className="scan-beam-line" />}
                 <span className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 group-hover:opacity-100">
                   <ZoomIn className="h-3 w-3 text-white" />
                 </span>
@@ -2250,8 +2308,16 @@ export const AIStudioView: React.FC<
             <div className="flex-1 space-y-3 overflow-y-auto p-5">
               {tutorMessages.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
-                  <Sparkles className={`h-8 w-8 ${palette.primaryText}`} />
-                  <p className="mt-2 font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  <CorporateMemphisCharacterScene
+                    pose="ai_tutor"
+                    domainBrand={{
+                      schoolName: user.schoolName,
+                      domain: user.orgDomain,
+                      isCustomDomain: Boolean(user.orgDomain && !isPersonalDomain(user.orgDomain)),
+                    }}
+                    className="mb-3 h-32 w-56"
+                  />
+                  <p className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-white">
                     Ask your EduPulse AI Tutor anything about {tutorSubject}
                   </p>
                   <p className="mt-1 max-w-md text-xs text-slate-600 dark:text-slate-300">
@@ -2316,8 +2382,11 @@ export const AIStudioView: React.FC<
                       </button>
                     )}
                     <div className="whitespace-pre-wrap">
-                      {m.text || (tutorBusy && idx === tutorMessages.length - 1 ? 'Thinking step-by-step...' : '')}
+                      {m.text || (tutorBusy && idx === tutorMessages.length - 1 ? 'Scanning & streaming step-by-step...' : '')}
                     </div>
+                    {tutorBusy && idx === tutorMessages.length - 1 && (
+                      <div className="scan-sweep-bar mt-2 h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
+                    )}
                     {m.citations && m.citations.length > 0 && (
                       <div className="mt-3 border-t border-slate-200/80 pt-2 dark:border-slate-800">
                         <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">

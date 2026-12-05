@@ -52,9 +52,15 @@ import {
   extractZipEntryBlob,
   getBlobFromVault,
   listVaultUsage,
+  parseHopeDriveSlideDeck,
   saveBlobToVault,
+  serializeHopeDriveSlideDeck,
 } from '../../lib/hopeDriveVault';
-import { openGoogleDrivePicker, uploadBinaryToGoogleDrive } from '../../lib/workspace';
+import {
+  createGooglePresentation,
+  openGoogleDrivePicker,
+  uploadBinaryToGoogleDrive,
+} from '../../lib/workspace';
 import { ModuleContextProps } from '../../lib/roleTheme';
 import {
   DriveFileType,
@@ -69,8 +75,13 @@ import {
   SchoolClass,
   UserProfile,
 } from '../../types/academic';
+import { isPersonalDomain } from '../../lib/policyEngine';
 import { ClassicProportionPieChart } from '../ClassicProportionPieChart';
-import { IllustratedEmptyState, MemphisIllustration } from '../MemphisIllustration';
+import {
+  DomainCharacterBrand,
+  HopeDriveSmartFigure,
+  IllustratedEmptyState,
+} from '../MemphisIllustration';
 import { HopeDriveStudioViewer } from './HopeDriveStudioViewer';
 import { HopePastPapersPanel } from './HopePastPapersPanel';
 import { NetworkManagerPanel, NetworkManagerTab } from './NetworkManagerPanel';
@@ -255,7 +266,7 @@ function buildSafeInlineDataUrl(text: string, mimeType: string): string | undefi
   try {
     const encoded = btoa(unescape(encodeURIComponent(text)));
     const dataUrl = `data:${mimeType};base64,${encoded}`;
-    return dataUrl.length <= 180_000 ? dataUrl : undefined;
+    return dataUrl.length <= 245_000 ? dataUrl : undefined;
   } catch {
     return undefined;
   }
@@ -296,6 +307,28 @@ export const EduDriveView: React.FC<
   onOpenChat,
 }) => {
   const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
+  const activeDriveSchool = useMemo(
+    () =>
+      schools.find(
+        (s) =>
+          s.id === user.schoolId ||
+          s.id === user.policyMatchedSchoolId ||
+          (user.orgDomain &&
+            ((s.domain || '').toLowerCase() === user.orgDomain.toLowerCase() ||
+              (s.verifiedDomains || []).some((d) => d.toLowerCase() === user.orgDomain!.toLowerCase())))
+      ) || null,
+    [schools, user.schoolId, user.policyMatchedSchoolId, user.orgDomain]
+  );
+  const driveDomainBrand: DomainCharacterBrand = useMemo(
+    () => ({
+      schoolName: activeDriveSchool?.name || user.schoolName,
+      domain: activeDriveSchool?.domain || user.orgDomain,
+      code: activeDriveSchool?.code,
+      accentColor: activeDriveSchool?.brandAccentColor,
+      isCustomDomain: Boolean(user.orgDomain && !isPersonalDomain(user.orgDomain)),
+    }),
+    [activeDriveSchool, user.schoolName, user.orgDomain]
+  );
 
   // Navigation & View Controls
   const [section, setSection] = useState<ExplorerSection>('explorer');
@@ -398,12 +431,18 @@ export const EduDriveView: React.FC<
   const [semanticQuery, setSemanticQuery] = useState('');
   const [semanticBusy, setSemanticBusy] = useState(false);
   const [semanticMatches, setSemanticMatches] = useState<SemanticMatch[]>([]);
+  const [semanticNotice, setSemanticNotice] = useState<string | null>(null);
   const [tidyBusy, setTidyBusy] = useState(false);
   const [tidyClusters, setTidyClusters] = useState<TidyCluster[]>([]);
+  const [tidyNotice, setTidyNotice] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameSuggestions, setRenameSuggestions] = useState<RenameSuggestion[]>([]);
+  const [renameNotice, setRenameNotice] = useState<string | null>(null);
   const [dupBusy, setDupBusy] = useState(false);
   const [dupGroups, setDupGroups] = useState<DuplicateGroup[]>([]);
+  const [dupNotice, setDupNotice] = useState<string | null>(null);
+  const [exportingSlides, setExportingSlides] = useState(false);
+  const [lastSlideDeckUrl, setLastSlideDeckUrl] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -807,14 +846,16 @@ export const EduDriveView: React.FC<
     }
   };
 
-  // Google Drive Picker Import
-  const handlePickFromGoogleDrive = async () => {
+  // Google Drive / Sheets / Slides Picker Import
+  const handlePickFromGoogleDrive = async (
+    mode: 'all' | 'sheets' | 'slides' = 'all'
+  ) => {
     if (!isStaff) {
       notify('Only Teachers and Administrators can import Google Drive files into Hope Drive.', 'info');
       return;
     }
     try {
-      const picked = await openGoogleDrivePicker('all');
+      const picked = await openGoogleDrivePicker(mode);
       if (picked) {
         setResTitle(picked.name);
         setResUrl(picked.url || '');
@@ -822,8 +863,8 @@ export const EduDriveView: React.FC<
         setResLocalBlobKey('');
         setResMimeType(picked.mimeType);
         const mime = picked.mimeType.toLowerCase();
-        if (mime.includes('spreadsheet') || mime.includes('csv')) setResFileType('CSV');
-        else if (mime.includes('presentation')) setResFileType('SLIDE');
+        if (mime.includes('spreadsheet') || mime.includes('csv') || mode === 'sheets') setResFileType('CSV');
+        else if (mime.includes('presentation') || mode === 'slides') setResFileType('SLIDE');
         else if (mime.includes('html')) setResFileType('HTML');
         else if (mime.includes('document')) setResFileType('DOC');
         else if (mime.includes('video/')) setResFileType('VIDEO');
@@ -831,14 +872,14 @@ export const EduDriveView: React.FC<
         else setResFileType('PDF');
         setResFolderId(activeFolderId !== 'all' ? activeFolderId : 'root');
         setShowResourceForm(true);
-        notify(`Attached "${picked.name}" from Google Drive. Review details to publish.`, 'success');
+        notify(`Attached "${picked.name}" from Google Workspace. Review details to publish.`, 'success');
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not open Google Drive Picker.';
       if (msg === 'WORKSPACE_AUTH_REQUIRED') {
         try {
-          await connectWorkspaceScopes('picker_drive');
-          notify('Google Drive connected. Click Google Drive Picker again.', 'info');
+          await connectWorkspaceScopes(mode === 'sheets' ? 'sheets' : mode === 'slides' ? 'slides' : 'picker_drive');
+          notify('Google Drive connected. Click again to pick your file.', 'info');
         } catch (e: unknown) {
           notify(e instanceof Error ? e.message : 'Drive consent cancelled.', 'error');
         }
@@ -846,6 +887,84 @@ export const EduDriveView: React.FC<
         notify(msg, 'error');
       }
     }
+  };
+
+  const handleExportAiSlideDeck = () => {
+    const topic = builderTopic.trim() || 'Lesson Overview';
+    const subject = builderSubject.trim() || 'General Studies';
+    const level = builderGrade.trim() || 'Secondary';
+    askConfirm({
+      title: 'Export Topic to Google Slides',
+      description: `Create a live Google Slides deck for "${topic}" (${subject}) in your Google Drive?`,
+      confirmLabel: 'Create Google Slides',
+      onConfirm: async () => {
+        setExportingSlides(true);
+        setLastSlideDeckUrl(null);
+        try {
+          let outlinePoints: string[] = [
+            `Learning objectives and core concepts for ${topic}`,
+            `Key formulas, definitions, and terminology in ${subject}`,
+            builderInstructions.trim() || `Worked classroom examples (${level})`,
+            'Discussion questions & formative comprehension check',
+          ];
+          try {
+            const aiRes = await callServerAI<{
+              reply?: { summary?: string; keyPoints?: string[]; studyTip?: string };
+            }>('/api/ai/hope-drive', {
+              action: 'summarize_qa',
+              fileTitle: `${topic} (${subject})`,
+              fileType: 'SLIDE',
+              question: `Generate 4 concise teaching slide talking points for "${topic}" (${subject}, ${level}). ${builderInstructions.trim()}`,
+              fileContent: `Topic: ${topic}\nSubject: ${subject}\nLevel: ${level}\nNotes: ${builderInstructions.trim()}`,
+            });
+            if (Array.isArray(aiRes.reply?.keyPoints) && aiRes.reply.keyPoints.length >= 2) {
+              outlinePoints = aiRes.reply.keyPoints.slice(0, 5);
+            }
+          } catch {
+            // Fall back to deterministic structured slide outline
+          }
+
+          const slidesSpec = [
+            {
+              title: `${topic} · Overview`,
+              body: `${subject} (${level})\n\n${outlinePoints[0] || ''}`,
+            },
+            ...outlinePoints.slice(1).map((pt, idx) => ({
+              title: `${topic} · Part ${idx + 2}`,
+              body: `• ${pt}`,
+            })),
+            {
+              title: 'Class Activity & Review',
+              body: `1. Summarize key takeaway from ${topic}\n2. Complete class check-in quiz\n3. Prepare questions for next lesson`,
+            },
+          ];
+
+          let deck;
+          try {
+            deck = await createGooglePresentation({
+              title: `${topic} — ${subject}`,
+              slides: slidesSpec,
+            });
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('slides');
+              deck = await createGooglePresentation({
+                title: `${topic} — ${subject}`,
+                slides: slidesSpec,
+              });
+            } else {
+              throw err;
+            }
+          }
+          setLastSlideDeckUrl(deck.url);
+          notify(`Created Google Slides "${deck.title}" (${deck.slideCount} slides).`, 'success');
+        } catch (err: unknown) {
+          notify(err instanceof Error ? err.message : 'Unable to export Google Slides deck.', 'error');
+        } finally {
+          setExportingSlides(false);
+        }
+      },
+    });
   };
 
   const applyUploadedFileToResourceForm = (item: AttachedUploadItem | null) => {
@@ -986,6 +1105,43 @@ export const EduDriveView: React.FC<
       let finalContentHash = resContentHash;
       let finalSizeBytes = resSizeBytes;
       let finalSizeLabel = resSizeLabel.trim() || '1.0 MB';
+      let finalUrl = resUrl.trim();
+
+      const isAuthoredSlideDeck =
+        resFileType === 'SLIDE' &&
+        !finalBlobKey &&
+        finalSummary.length > 0;
+
+      if (isAuthoredSlideDeck) {
+        const parsedSlides = parseHopeDriveSlideDeck(finalSummary, resTitle.trim() || 'Slide Deck');
+        const deckJson = serializeHopeDriveSlideDeck(parsedSlides);
+        const buf = new TextEncoder().encode(deckJson).buffer;
+        finalContentHash = await computeSha256Hex(buf);
+        finalBlobKey = `blob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        finalMime = 'application/json';
+        finalSizeBytes = buf.byteLength;
+        finalSizeLabel = formatBytesLabel(buf.byteLength);
+        const readableDeckSummary = parsedSlides
+          .map(
+            (s) =>
+              `Slide ${s.slideNumber}: ${s.title}${s.bullets.length ? ` — ${s.bullets.slice(0, 2).join('; ')}` : ''}`
+          )
+          .join('\n')
+          .slice(0, 4800);
+        await saveBlobToVault({
+          key: finalBlobKey,
+          name: resTitle.trim().slice(0, 160),
+          mimeType: 'application/json',
+          sizeBytes: buf.byteLength,
+          contentHash: finalContentHash,
+          buffer: buf,
+          textPreview: readableDeckSummary,
+        });
+        if (!finalUrl) {
+          finalUrl = buildSafeInlineDataUrl(deckJson, 'application/json') || '';
+        }
+        finalSummary = readableDeckSummary;
+      }
 
       const hasRichDocLayout =
         (resFileType === 'DOC' || resFileType === 'HTML') &&
@@ -1012,6 +1168,7 @@ export const EduDriveView: React.FC<
           buffer: buf,
           textPreview: finalSummary.slice(0, 3500),
         });
+        finalSummary = finalSummary.replace(/data:[^"'\s)]+/gi, '[embedded media]').slice(0, 4800);
       }
 
       await createRecord('driveResources', {
@@ -1021,7 +1178,7 @@ export const EduDriveView: React.FC<
         title: resTitle.trim().slice(0, 160),
         fileType: resFileType,
         ...(finalMime ? { mimeType: finalMime.slice(0, 140) } : {}),
-        url: resUrl.trim(),
+        url: finalUrl,
         driveFileId: resDriveFileId.trim(),
         ...(finalBlobKey ? { localBlobKey: finalBlobKey } : {}),
         ...(finalContentHash ? { contentHash: finalContentHash } : {}),
@@ -1110,15 +1267,34 @@ export const EduDriveView: React.FC<
     const blobKey =
       targetRes.localBlobKey ||
       `blob_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-    const mime =
-      targetRes.mimeType ||
-      (targetRes.fileType === 'HTML'
-        ? 'text/html'
-        : targetRes.fileType === 'CSV'
-        ? 'text/csv'
-        : 'text/plain');
+    const isStructuredSlideDeck =
+      targetRes.fileType === 'SLIDE' &&
+      newText.trim().startsWith('{') &&
+      newText.includes('edupulse-slide-deck');
+    const mime = isStructuredSlideDeck
+      ? 'application/json'
+      : targetRes.mimeType ||
+        (targetRes.fileType === 'HTML'
+          ? 'text/html'
+          : targetRes.fileType === 'CSV'
+          ? 'text/csv'
+          : 'text/plain');
     const sizeBytes = buffer.byteLength;
     const sizeLabel = formatBytesLabel(sizeBytes);
+
+    let cleanNotes = newText.slice(0, 4900);
+    if (isStructuredSlideDeck) {
+      const parsedSlides = parseHopeDriveSlideDeck(newText, targetRes.title);
+      cleanNotes = parsedSlides
+        .map(
+          (s) =>
+            `Slide ${s.slideNumber}: ${s.title}${
+              s.mediaItems?.length ? ` (${s.mediaItems.length} media)` : ''
+            }`
+        )
+        .join('\n')
+        .slice(0, 4900);
+    }
 
     await saveBlobToVault({
       key: blobKey,
@@ -1127,16 +1303,18 @@ export const EduDriveView: React.FC<
       sizeBytes,
       contentHash,
       buffer,
-      textPreview: newText.slice(0, 4000),
+      textPreview: cleanNotes,
     });
 
-    const safeUrl = buildSafeInlineDataUrl(newText, mime);
+    const keepExternalUrl = Boolean(targetRes.url && /^https?:\/\//i.test(targetRes.url));
+    const safeUrl = keepExternalUrl ? undefined : buildSafeInlineDataUrl(newText, mime);
     await updateRecord('driveResources', targetRes.id, {
       localBlobKey: blobKey,
       contentHash,
       sizeBytes,
       sizeLabel,
-      summaryNotes: newText.slice(0, 4900),
+      summaryNotes: cleanNotes,
+      ...(isStructuredSlideDeck ? { mimeType: 'application/json' } : {}),
       ...(safeUrl ? { url: safeUrl } : {}),
     });
 
@@ -1148,7 +1326,8 @@ export const EduDriveView: React.FC<
             contentHash,
             sizeBytes,
             sizeLabel,
-            summaryNotes: newText.slice(0, 4900),
+            summaryNotes: cleanNotes,
+            ...(isStructuredSlideDeck ? { mimeType: 'application/json' } : {}),
             ...(safeUrl ? { url: safeUrl } : {}),
           }
         : prev
@@ -1287,14 +1466,28 @@ export const EduDriveView: React.FC<
   const handleSemanticSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!semanticQuery.trim()) return;
+    if (catalogPayloadForAI.length === 0) {
+      setSemanticMatches([]);
+      setSemanticNotice('No permitted files in this drive catalog yet to search.');
+      return;
+    }
     setSemanticBusy(true);
+    setSemanticNotice(null);
     try {
-      const data = await callServerAI<{ matches?: SemanticMatch[] }>('/api/ai/hope-drive', {
-        action: 'semantic_search',
-        query: semanticQuery.trim(),
-        items: catalogPayloadForAI,
-      });
-      setSemanticMatches(Array.isArray(data.matches) ? data.matches : []);
+      const data = await callServerAI<{ matches?: SemanticMatch[] }>(
+        '/api/ai/hope-drive',
+        {
+          action: 'semantic_search',
+          query: semanticQuery.trim(),
+          items: catalogPayloadForAI,
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
+      const found = Array.isArray(data.matches) ? data.matches : [];
+      setSemanticMatches(found);
+      if (found.length === 0) {
+        setSemanticNotice(`No files matched "${semanticQuery.trim()}". Try broader keywords or toggle indexing consent.`);
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Semantic search failed.', 'error');
     } finally {
@@ -1304,13 +1497,27 @@ export const EduDriveView: React.FC<
 
   const handleRunSmartTidy = async () => {
     if (!isStaff) return;
+    if (catalogPayloadForAI.length < 2) {
+      setTidyClusters([]);
+      setTidyNotice('Add at least 2 files to Hope Drive before running Smart Tidy clustering.');
+      return;
+    }
     setTidyBusy(true);
+    setTidyNotice(null);
     try {
-      const data = await callServerAI<{ clusters?: TidyCluster[] }>('/api/ai/hope-drive', {
-        action: 'smart_tidy',
-        items: catalogPayloadForAI,
-      });
-      setTidyClusters(Array.isArray(data.clusters) ? data.clusters : []);
+      const data = await callServerAI<{ clusters?: TidyCluster[] }>(
+        '/api/ai/hope-drive',
+        {
+          action: 'smart_tidy',
+          items: catalogPayloadForAI,
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
+      const clusters = Array.isArray(data.clusters) ? data.clusters : [];
+      setTidyClusters(clusters);
+      if (clusters.length === 0) {
+        setTidyNotice('Your current files are already well organized across folders.');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Smart Tidy scan failed.', 'error');
     } finally {
@@ -1347,13 +1554,27 @@ export const EduDriveView: React.FC<
 
   const handleRunBatchRename = async () => {
     if (!isStaff) return;
+    if (catalogPayloadForAI.length === 0) {
+      setRenameSuggestions([]);
+      setRenameNotice('Upload at least 1 file before scanning for academic filename improvements.');
+      return;
+    }
     setRenameBusy(true);
+    setRenameNotice(null);
     try {
-      const data = await callServerAI<{ suggestions?: RenameSuggestion[] }>('/api/ai/hope-drive', {
-        action: 'batch_rename',
-        items: catalogPayloadForAI,
-      });
-      setRenameSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+      const data = await callServerAI<{ suggestions?: RenameSuggestion[] }>(
+        '/api/ai/hope-drive',
+        {
+          action: 'batch_rename',
+          items: catalogPayloadForAI,
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
+      const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+      setRenameSuggestions(suggestions);
+      if (suggestions.length === 0) {
+        setRenameNotice('All filenames already follow clear academic naming conventions.');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Batch AI rename scan failed.', 'error');
     } finally {
@@ -1379,18 +1600,70 @@ export const EduDriveView: React.FC<
   };
 
   const handleRunDuplicateScan = async () => {
+    if (catalogPayloadForAI.length < 2) {
+      setDupGroups([]);
+      setDupNotice('Upload at least 2 files to compare near-duplicate resources.');
+      return;
+    }
     setDupBusy(true);
+    setDupNotice(null);
     try {
-      const data = await callServerAI<{ groups?: DuplicateGroup[] }>('/api/ai/hope-drive', {
-        action: 'duplicate_scan',
-        items: catalogPayloadForAI,
-      });
-      setDupGroups(Array.isArray(data.groups) ? data.groups : []);
+      const data = await callServerAI<{ groups?: DuplicateGroup[] }>(
+        '/api/ai/hope-drive',
+        {
+          action: 'duplicate_scan',
+          items: catalogPayloadForAI,
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
+      const groups = Array.isArray(data.groups) ? data.groups : [];
+      setDupGroups(groups);
+      if (groups.length === 0) {
+        setDupNotice('No AI near-duplicate files detected across your visible Hope Drive catalog.');
+      } else {
+        notify(`Found ${groups.length} near-duplicate group(s) for review.`, 'info');
+      }
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : 'Duplicate scan failed.', 'error');
+      const msg = err instanceof Error ? err.message : 'Duplicate scan failed.';
+      setDupNotice(msg);
+      notify(msg, 'error');
     } finally {
       setDupBusy(false);
     }
+  };
+
+  const handleCleanDuplicateGroup = (group: DuplicateGroup) => {
+    if (!isStaff || group.duplicateIds.length < 2) return;
+    const removable = group.duplicateIds
+      .slice(1)
+      .map((id) => resources.find((r) => r.id === id))
+      .filter((r): r is DriveResource =>
+        Boolean(r && (user.role === 'ADMINISTRATOR' || r.ownerId === user.uid))
+      );
+    if (removable.length === 0) {
+      notify('No removable owned duplicate copies were found in this group.', 'info');
+      return;
+    }
+    askConfirm({
+      title: 'Clean Duplicate Group',
+      description: `Keep the primary file in "${group.label}" and permanently remove ${removable.length} redundant copy/copies?`,
+      confirmLabel: 'Remove Duplicates',
+      variant: 'danger',
+      onConfirm: async () => {
+        let removed = 0;
+        for (const copy of removable) {
+          if (copy.localBlobKey) await deleteBlobFromVault(copy.localBlobKey);
+          await deleteRecord('driveResources', copy.id)
+            .then(() => {
+              removed += 1;
+            })
+            .catch(() => {});
+        }
+        setDupGroups((prev) => prev.filter((g) => g.label !== group.label));
+        await refreshVaultStats();
+        notify(`Kept primary copy and removed ${removed} duplicate file(s).`, 'success');
+      },
+    });
   };
 
   // Share / Visibility / Delete
@@ -2004,11 +2277,27 @@ export const EduDriveView: React.FC<
                 </button>
                 <button
                   type="button"
-                  onClick={handlePickFromGoogleDrive}
+                  onClick={() => void handlePickFromGoogleDrive('all')}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
                   <HardDrive className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>Google Drive</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePickFromGoogleDrive('sheets')}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  <span>Sheets</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePickFromGoogleDrive('slides')}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Columns2 className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Slides</span>
                 </button>
               </div>
             ) : (
@@ -2189,14 +2478,38 @@ export const EduDriveView: React.FC<
                   } ${inputCls}`}
                 />
 
-                <button
-                  type="submit"
-                  disabled={builderBusy}
-                  className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>{builderBusy ? 'Generating Resource...' : 'Generate & Open in Studio'}</span>
-                </button>
+                <div className="sm:col-span-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={builderBusy}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>{builderBusy ? 'Generating Resource...' : 'Generate & Open in Studio'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingSlides || !builderTopic.trim()}
+                    onClick={handleExportAiSlideDeck}
+                    className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+                  >
+                    <Columns2 className="h-3.5 w-3.5" />
+                    <span>{exportingSlides ? 'Creating Slides...' : 'Export Topic to Google Slides'}</span>
+                  </button>
+                </div>
+                {lastSlideDeckUrl && (
+                  <div className="sm:col-span-3 flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    <span>Google Slides deck created successfully.</span>
+                    <a
+                      href={lastSlideDeckUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-bold underline"
+                    >
+                      Open Slides
+                    </a>
+                  </div>
+                )}
               </form>
             )}
 
@@ -2449,10 +2762,10 @@ export const EduDriveView: React.FC<
                   placeholder="Size label (e.g., 1.2 MB)"
                   className={inputCls}
                 />
-                {(resFileType === 'DOC' || resFileType === 'HTML' || resFileType === 'CODE') && (
+                {(resFileType === 'DOC' || resFileType === 'SLIDE' || resFileType === 'HTML' || resFileType === 'CODE') && (
                   <div className="sm:col-span-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800/70">
                     <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      Rich Document Media:
+                      {resFileType === 'SLIDE' ? 'Slide Deck Media (separate slides with ---):' : 'Rich Document Media:'}
                     </span>
                     <button
                       type="button"
@@ -2512,10 +2825,23 @@ export const EduDriveView: React.FC<
                 {/* Editorial Corporate Memphis Hero Strip */}
                 <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-slate-800 dark:bg-slate-900 lg:flex-row lg:items-center lg:justify-between">
                   <div className="flex min-w-0 flex-1 items-start gap-4 sm:items-center">
-                    <MemphisIllustration
-                      scene="drive_hero"
-                      className={isSplitOpen ? 'hidden' : 'hidden h-24 w-36 shrink-0 sm:block'}
-                      imgClassName="h-full w-full rounded-lg bg-white object-contain p-1 dark:bg-slate-800"
+                    <HopeDriveSmartFigure
+                      mode="hero"
+                      studioKind={
+                        typeFilter === 'SLIDE'
+                          ? 'slide'
+                          : typeFilter === 'PDF'
+                          ? 'pdf'
+                          : typeFilter === 'CSV'
+                          ? 'workbook'
+                          : typeFilter === 'HTML' || typeFilter === 'CODE'
+                          ? 'code'
+                          : typeFilter === 'IMAGE' || typeFilter === 'VIDEO'
+                          ? 'image'
+                          : undefined
+                      }
+                      domainBrand={driveDomainBrand}
+                      className={isSplitOpen ? 'hidden' : 'hidden h-28 w-44 shrink-0 sm:block'}
                     />
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400 leading-snug">
@@ -2749,10 +3075,11 @@ export const EduDriveView: React.FC<
                 {displayedResources.length === 0 ? (
                   <IllustratedEmptyState
                     scene="drive_empty"
+                    domainBrand={driveDomainBrand}
                     title="No files in this directory"
                     description={
                       isStaff
-                        ? 'Drag and drop Word, Excel, PDF, HTML, or image files here, click Upload Files, or create a new document/form above.'
+                        ? 'Drag and drop Word, Excel, PDF, PowerPoint slides, HTML, or image files here, click Upload Files, or create a new document/form above.'
                         : 'Your teachers have not published files into this folder yet, or try exploring subscribed notes in Networks.'
                     }
                   />
@@ -3290,9 +3617,16 @@ export const EduDriveView: React.FC<
                       className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      <span>{dupBusy ? 'Running AI Check...' : 'Also Check Near-Duplicates (AI)'}</span>
+                      <span>{dupBusy ? 'Scanning Catalog...' : 'Also Check Near-Duplicates (AI)'}</span>
                     </button>
                   </div>
+
+                  {dupBusy && (
+                    <div className="mt-3 space-y-1.5 rounded-lg border border-blue-200/80 bg-blue-50/60 px-3 py-2 text-xs text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-200">
+                      <span>Comparing file hashes and titles across Hope Drive...</span>
+                      <div className="scan-sweep-bar h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
+                    </div>
+                  )}
 
                   {analyzerStats.exactDuplicates.length === 0 ? (
                     <p className="mt-3 text-xs text-emerald-700 dark:text-emerald-400">
@@ -3333,16 +3667,33 @@ export const EduDriveView: React.FC<
                     </div>
                   )}
 
+                  {dupNotice && (
+                    <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                      {dupNotice}
+                    </p>
+                  )}
+
                   {dupGroups.length > 0 && (
                     <div className="mt-3 space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
                       <div className="text-xs font-bold text-slate-900 dark:text-slate-100">AI Near-Duplicate Suggestions</div>
                       {dupGroups.map((g, i) => (
-                        <div key={i} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/60">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100">{g.label}</div>
-                          <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">{g.reason}</div>
-                          <div className="mt-1 font-mono text-[11px] text-amber-700 dark:text-amber-400 tabular-nums">
-                            {g.duplicateIds.length} related file(s)
+                        <div key={i} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/60">
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">{g.label}</div>
+                            <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">{g.reason}</div>
+                            <div className="mt-1 font-mono text-[11px] text-amber-700 dark:text-amber-400 tabular-nums">
+                              {g.duplicateIds.length} related file(s)
+                            </div>
                           </div>
+                          {isStaff && g.duplicateIds.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleCleanDuplicateGroup(g)}
+                              className="shrink-0 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/50"
+                            >
+                              Keep Primary &amp; Remove Copies
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -3399,6 +3750,19 @@ export const EduDriveView: React.FC<
                       <span>{semanticBusy ? 'Searching...' : 'Semantic Search'}</span>
                     </button>
                   </form>
+
+                  {semanticBusy && (
+                    <div className="mt-3 space-y-1.5 rounded-lg border border-blue-200/80 bg-blue-50/60 px-3 py-2 text-xs text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-200">
+                      <span>Scanning Drive catalog conceptually...</span>
+                      <div className="scan-sweep-bar h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
+                    </div>
+                  )}
+
+                  {semanticNotice && (
+                    <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                      {semanticNotice}
+                    </p>
+                  )}
 
                   {semanticMatches.length > 0 && (
                     <div className="mt-4 divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
@@ -3462,6 +3826,19 @@ export const EduDriveView: React.FC<
                         </button>
                       </div>
 
+                      {(tidyBusy || renameBusy) && (
+                        <div className="space-y-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/60 px-3 py-2 text-xs text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/35 dark:text-indigo-200">
+                          <span>{tidyBusy ? 'Organizing files into smart folders...' : 'Analyzing academic filenames...'}</span>
+                          <div className="scan-sweep-bar h-1.5 w-full bg-indigo-100 dark:bg-slate-800" />
+                        </div>
+                      )}
+
+                      {tidyNotice && (
+                        <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                          {tidyNotice}
+                        </p>
+                      )}
+
                       {tidyClusters.map((c) => (
                         <div key={c.folderName} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/60">
                           <div className="flex items-center justify-between gap-2">
@@ -3479,6 +3856,12 @@ export const EduDriveView: React.FC<
                           <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">{c.reason}</p>
                         </div>
                       ))}
+
+                      {renameNotice && (
+                        <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                          {renameNotice}
+                        </p>
+                      )}
 
                       {renameSuggestions.length > 0 && (
                         <div className="space-y-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3 text-xs dark:border-indigo-900/60 dark:bg-indigo-950/30">

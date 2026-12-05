@@ -17,6 +17,7 @@ import {
   initializeFirestore,
   memoryLocalCache,
   persistentLocalCache,
+  persistentMultipleTabManager,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -25,6 +26,12 @@ import {
   isConfidentialOptionalEmail,
   sha256Hex,
 } from './policyEngine';
+import {
+  endAsyncActivity,
+  isConnectivityOrServerFailure,
+  reportPortalError,
+  startAsyncActivity,
+} from './portalActivityBus';
 
 export { isConfidentialOptionalEmail };
 
@@ -67,7 +74,9 @@ function createFirestoreInstance(): Firestore {
       app,
       {
         experimentalForceLongPolling: true,
-        localCache: useMemoryCache ? memoryLocalCache() : persistentLocalCache(),
+        localCache: useMemoryCache
+          ? memoryLocalCache()
+          : persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
       },
       namedDbId
     );
@@ -125,6 +134,10 @@ export type WorkspaceScopeGroup =
   | 'calendar'
   | 'calendar_gmail'
   | 'docs_forms'
+  | 'sheets'
+  | 'slides'
+  | 'meet'
+  | 'contacts'
   | 'tasks'
   | 'chat'
   | 'classroom'
@@ -133,12 +146,19 @@ export type WorkspaceScopeGroup =
 
 const TIER1_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
   'https://www.googleapis.com/auth/drive.metadata.readonly',
   'https://www.googleapis.com/auth/calendar.events',
   'https://www.googleapis.com/auth/documents',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/presentations',
+  'https://www.googleapis.com/auth/meetings.space.created',
+  'https://www.googleapis.com/auth/meetings.space.readonly',
   'https://www.googleapis.com/auth/forms.body',
   'https://www.googleapis.com/auth/forms.responses.readonly',
   'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/contacts.readonly',
+  'https://www.googleapis.com/auth/directory.readonly',
   'https://www.googleapis.com/auth/classroom.courses.readonly',
   'https://www.googleapis.com/auth/classroom.coursework.students',
   'https://www.googleapis.com/auth/classroom.announcements',
@@ -149,6 +169,7 @@ const TIER1_SCOPES = [
 export const WORKSPACE_SCOPE_GROUPS: Record<Exclude<WorkspaceScopeGroup, 'all'>, string[]> = {
   picker_drive: [
     'https://www.googleapis.com/auth/drive.file',
+    'https://www.googleapis.com/auth/drive.readonly',
     'https://www.googleapis.com/auth/drive.metadata.readonly',
   ],
   calendar: [
@@ -164,6 +185,30 @@ export const WORKSPACE_SCOPE_GROUPS: Record<Exclude<WorkspaceScopeGroup, 'all'>,
     'https://www.googleapis.com/auth/drive.file',
     'https://www.googleapis.com/auth/forms.body',
     'https://www.googleapis.com/auth/forms.responses.readonly',
+  ],
+  sheets: [
+    'https://www.googleapis.com/auth/spreadsheets',
+    'https://www.googleapis.com/auth/spreadsheets.readonly',
+    'https://www.googleapis.com/auth/drive.file',
+  ],
+  slides: [
+    'https://www.googleapis.com/auth/presentations',
+    'https://www.googleapis.com/auth/presentations.readonly',
+    'https://www.googleapis.com/auth/drive.file',
+  ],
+  meet: [
+    'https://www.googleapis.com/auth/meetings.space.created',
+    'https://www.googleapis.com/auth/meetings.space.readonly',
+    'https://www.googleapis.com/auth/meetings.space.settings',
+  ],
+  contacts: [
+    'https://www.googleapis.com/auth/contacts',
+    'https://www.googleapis.com/auth/contacts.readonly',
+    'https://www.googleapis.com/auth/contacts.other.readonly',
+    'https://www.googleapis.com/auth/directory.readonly',
+    'https://www.googleapis.com/auth/user.emails.read',
+    'https://www.googleapis.com/auth/user.organization.read',
+    'https://www.googleapis.com/auth/user.phonenumbers.read',
   ],
   tasks: [
     'https://www.googleapis.com/auth/tasks',
@@ -204,37 +249,64 @@ export function getConnectedWorkspaceGroups(): WorkspaceScopeGroup[] {
   return Array.from(grantedGroups);
 }
 
+export function isFirestoreOfflineError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('the client is offline') ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline')
+  );
+}
+
+let activeConnectionProbe: Promise<{ ok: boolean; error?: string }> | null = null;
+
 export async function testFirestoreConnection(): Promise<{ ok: boolean; error?: string }> {
-  const probe = async () => {
-    await enableNetwork(db).catch(() => {});
-    await getDocFromServer(doc(db, 'test', 'connection'));
+  if (activeConnectionProbe) {
+    return activeConnectionProbe;
+  }
+
+  const run = async (): Promise<{ ok: boolean; error?: string }> => {
+    const probe = async () => {
+      await enableNetwork(db).catch(() => {});
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    };
+
+    try {
+      await probe();
+      return { ok: true };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (isFirestoreOfflineError(error)) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return { ok: false, error: msg };
+        }
+        // Retry once after allowing transport initialization to settle
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        try {
+          await probe();
+          return { ok: true };
+        } catch (retryError: unknown) {
+          const retryMsg = retryError instanceof Error ? retryError.message : String(retryError);
+          if (isFirestoreOfflineError(retryError)) {
+            console.error('Firestore appears offline. Please check Firebase configuration.');
+            return { ok: false, error: retryMsg };
+          }
+          return { ok: true };
+        }
+      }
+      return { ok: true };
+    }
   };
 
-  try {
-    await probe();
-    return { ok: true };
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('the client is offline')) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        return { ok: false, error: msg };
-      }
-      // Retry once after allowing transport initialization to settle
-      await new Promise((resolve) => setTimeout(resolve, 900));
-      try {
-        await probe();
-        return { ok: true };
-      } catch (retryError: unknown) {
-        const retryMsg = retryError instanceof Error ? retryError.message : String(retryError);
-        if (retryMsg.includes('the client is offline')) {
-          console.error('Firestore appears offline. Please check Firebase configuration.');
-          return { ok: false, error: retryMsg };
-        }
-        return { ok: true };
-      }
-    }
-    return { ok: true };
-  }
+  activeConnectionProbe = run().finally(() => {
+    activeConnectionProbe = null;
+  });
+  return activeConnectionProbe;
 }
 
 export enum OperationType {
@@ -604,6 +676,10 @@ export async function connectWorkspaceScopes(group: WorkspaceScopeGroup = 'all')
       grantedGroups.add('picker_drive');
       grantedGroups.add('calendar');
       grantedGroups.add('docs_forms');
+      grantedGroups.add('sheets');
+      grantedGroups.add('slides');
+      grantedGroups.add('meet');
+      grantedGroups.add('contacts');
       grantedGroups.add('tasks');
       grantedGroups.add('classroom');
     }
@@ -674,33 +750,116 @@ export function subscribeSchoolAuth(
   });
 }
 
+export async function refreshServerAuthContext(): Promise<void> {
+  try {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    const idToken = await currentUser.getIdToken(false);
+    await fetch('/api/ai/refresh-context', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }).catch(() => {});
+  } catch {
+    // Non-blocking cache invalidation
+  }
+}
+
+function looksLikeHtmlPayload(raw: string, contentType: string): boolean {
+  const ct = contentType.toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml')) return true;
+  const trimmed = raw.trim().slice(0, 200).toLowerCase();
+  return trimmed.startsWith('<!doctype') || trimmed.startsWith('<html') || trimmed.startsWith('<head');
+}
+
+function summarizeNonJsonBody(raw: string): string {
+  const plain = raw
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plain.slice(0, 180);
+}
+
+async function clearStaleApiServiceWorkers(): Promise<void> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(regs.map((r) => r.update().catch(() => {})));
+  } catch {
+    // Non-blocking
+  }
+}
+
+const clientAiCache = new Map<string, { expiresAt: number; data: unknown }>();
+const CLIENT_AI_CACHE_MAX = 40;
+
+function readClientAiCache<T>(key: string): T | null {
+  const hit = clientAiCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    clientAiCache.delete(key);
+    return null;
+  }
+  clientAiCache.delete(key);
+  clientAiCache.set(key, hit);
+  return hit.data as T;
+}
+
+function writeClientAiCache(key: string, data: unknown, ttlMs: number): void {
+  if (ttlMs <= 0) return;
+  if (clientAiCache.size >= CLIENT_AI_CACHE_MAX) {
+    const oldest = clientAiCache.keys().next().value;
+    if (oldest) clientAiCache.delete(oldest);
+  }
+  clientAiCache.set(key, { expiresAt: Date.now() + ttlMs, data });
+}
+
 export async function callServerAI<T = Record<string, unknown>>(
   endpoint: string,
   payload: Record<string, unknown>,
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; taskLabel?: string; suppressGlobalVideo?: boolean; cacheTtlMs?: number }
 ): Promise<T> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error('Please sign in with your EduPulse school account to use AI features.');
   }
 
-  const executeCall = async (forceRefresh: boolean) => {
+  const normalizedEndpoint = endpoint.endsWith('/') && endpoint.length > 5 ? endpoint.slice(0, -1) : endpoint;
+  const bodyString = JSON.stringify(payload);
+  const cacheTtlMs = options?.cacheTtlMs ?? 0;
+  const cacheKey = cacheTtlMs > 0 ? `${currentUser.uid}:${normalizedEndpoint}:${bodyString}` : '';
+  if (cacheKey) {
+    const cached = readClientAiCache<T>(cacheKey);
+    if (cached !== null) {
+      return cached;
+    }
+  }
+
+  const taskId = startAsyncActivity(options?.taskLabel || 'Running EduPulse AI...', {
+    suppressGlobalVideo: options?.suppressGlobalVideo,
+  });
+
+  const executeCall = async (forceRefresh: boolean, targetUrl: string) => {
     const idToken = await currentUser.getIdToken(forceRefresh);
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), options?.timeoutMs ?? 45_000);
     try {
-      return await fetch(endpoint, {
+      return await fetch(targetUrl, {
         method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify(payload),
+        body: bodyString,
         signal: controller.signal,
       });
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
-        throw new Error('AI request timed out. Please try again with a shorter prompt or check your connection.');
+        throw new Error('AI request timed out. Please check your Wi-Fi connection or try a shorter prompt.');
       }
       throw err;
     } finally {
@@ -708,31 +867,178 @@ export async function callServerAI<T = Record<string, unknown>>(
     }
   };
 
-  let res = await executeCall(false);
-  if (res.status === 401) {
-    res = await executeCall(true);
-  }
-
-  const rawText = await res.text();
-  let data: Record<string, unknown> = {};
-  if (rawText) {
-    try {
-      data = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      if (!res.ok) {
-        throw new Error(`AI service returned ${res.status}: ${rawText.slice(0, 180)}`);
-      }
-      throw new Error('AI service returned an unexpected non-JSON response.');
+  try {
+    let res = await executeCall(false, normalizedEndpoint);
+    if (res.status === 401) {
+      res = await executeCall(true, normalizedEndpoint);
     }
+
+    let contentType = res.headers.get('content-type') || '';
+    let rawText = await res.text();
+
+    // Self-heal once if a stale Service Worker or edge cache returned an HTML shell instead of API JSON
+    if (looksLikeHtmlPayload(rawText, contentType)) {
+      await clearStaleApiServiceWorkers();
+      const bustSep = normalizedEndpoint.includes('?') ? '&' : '?';
+      const bustedUrl = `${normalizedEndpoint}${bustSep}_cb=${Date.now()}`;
+      res = await executeCall(false, bustedUrl);
+      if (res.status === 401) {
+        res = await executeCall(true, bustedUrl);
+      }
+      contentType = res.headers.get('content-type') || '';
+      rawText = await res.text();
+    }
+
+    let data: Record<string, unknown> = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        const snippet = summarizeNonJsonBody(rawText);
+        if (!res.ok) {
+          throw new Error(
+            snippet
+              ? `AI service returned HTTP ${res.status}: ${snippet}`
+              : `AI service returned HTTP ${res.status}.`
+          );
+        }
+        if (looksLikeHtmlPayload(rawText, contentType)) {
+          throw new Error(
+            `AI endpoint (${normalizedEndpoint}) received an HTML page instead of JSON. Refresh the portal page and retry.`
+          );
+        }
+        throw new Error(
+          `AI endpoint (${normalizedEndpoint}) returned non-JSON text${snippet ? `: ${snippet}` : '.'}`
+        );
+      }
+    }
+    if (!res.ok) {
+      const msg =
+        typeof data?.error === 'string' && data.error
+          ? data.error
+          : `AI request failed (${res.status})`;
+      if (res.status >= 500) {
+        reportPortalError({
+          title: 'AI Service Temporarily Unavailable',
+          message: `${msg} Please check your Wi-Fi or contact Campus IT Support if this continues.`,
+          code: `AI_HTTP_${res.status}`,
+          category: 'AI_SERVICE',
+          source: normalizedEndpoint,
+        });
+      }
+      throw new Error(msg);
+    }
+    if (cacheKey) {
+      writeClientAiCache(cacheKey, data, cacheTtlMs);
+    }
+    return data as T;
+  } catch (err: unknown) {
+    if (isConnectivityOrServerFailure(err)) {
+      reportPortalError({
+        title: 'Connection or AI Service Error',
+        message:
+          err instanceof Error
+            ? `${err.message} Check your Wi-Fi connection or contact Campus IT Support.`
+            : 'Unable to reach EduPulse AI. Check your Wi-Fi connection or contact Campus IT Support.',
+        code: 'AI_CONNECTIVITY_ERROR',
+        category: 'NETWORK',
+        source: normalizedEndpoint,
+      });
+    }
+    throw err;
+  } finally {
+    endAsyncActivity(taskId);
   }
-  if (!res.ok) {
-    throw new Error(
-      typeof data?.error === 'string' && data.error
-        ? data.error
-        : `AI request failed (${res.status})`
-    );
+}
+
+export async function testServerAIDiagnostics(): Promise<{
+  ok: boolean;
+  model?: string;
+  latencyMs?: number;
+  priorityTier?: string;
+  thinkingTier?: string;
+  checkedAt?: string;
+  error?: string;
+}> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Sign in with your EduPulse account to run Live AI Diagnostics.');
   }
-  return data as T;
+  const taskId = startAsyncActivity('Running AI Diagnostics...');
+  try {
+    const runDiag = async (forceRefresh: boolean, url: string) => {
+      const idToken = await currentUser.getIdToken(forceRefresh);
+      return fetch(url, {
+        method: 'GET',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+    };
+    let res = await runDiag(false, '/api/ai/diagnostics');
+    if (res.status === 401) {
+      res = await runDiag(true, '/api/ai/diagnostics');
+    }
+    let rawText = await res.text();
+    let contentType = res.headers.get('content-type') || '';
+    if (looksLikeHtmlPayload(rawText, contentType)) {
+      await clearStaleApiServiceWorkers();
+      res = await runDiag(false, `/api/ai/diagnostics?_cb=${Date.now()}`);
+      rawText = await res.text();
+      contentType = res.headers.get('content-type') || '';
+    }
+    let data: {
+      ok?: boolean;
+      model?: string;
+      latencyMs?: number;
+      priorityTier?: string;
+      thinkingTier?: string;
+      checkedAt?: string;
+      error?: string;
+    } = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        const snippet = summarizeNonJsonBody(rawText);
+        throw new Error(
+          looksLikeHtmlPayload(rawText, contentType)
+            ? 'Diagnostics endpoint returned HTML instead of JSON. Reload the page to refresh routes.'
+            : snippet || `AI diagnostics returned non-JSON HTTP ${res.status}`
+        );
+      }
+    }
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `AI diagnostics returned HTTP ${res.status}`);
+    }
+    return {
+      ok: true,
+      model: data.model,
+      latencyMs: data.latencyMs,
+      priorityTier: data.priorityTier,
+      thinkingTier: data.thinkingTier,
+      checkedAt: data.checkedAt,
+    };
+  } catch (err: unknown) {
+    if (isConnectivityOrServerFailure(err)) {
+      reportPortalError({
+        title: 'AI Diagnostics Connection Failed',
+        message:
+          err instanceof Error
+            ? `${err.message} Check your Wi-Fi connection or contact Campus IT Support.`
+            : 'Unable to complete AI diagnostics. Check your Wi-Fi or contact Campus IT Support.',
+        code: 'AI_DIAG_FAIL',
+        category: 'NETWORK',
+        source: '/api/ai/diagnostics',
+      });
+    }
+    throw err;
+  } finally {
+    endAsyncActivity(taskId);
+  }
 }
 
 export interface AICitation {
@@ -747,6 +1053,8 @@ export async function callServerAIStream(
     onDelta: (chunkText: string) => void;
     onCitations?: (citations: AICitation[]) => void;
     signal?: AbortSignal;
+    taskLabel?: string;
+    suppressGlobalVideo?: boolean;
   }
 ): Promise<void> {
   const currentUser = auth.currentUser;
@@ -754,11 +1062,18 @@ export async function callServerAIStream(
     throw new Error('Please sign in with your EduPulse school account to use AI features.');
   }
 
-  const startFetch = async (forceRefresh: boolean) => {
+  const suppressGlobalVideo = handlers.suppressGlobalVideo ?? true;
+  const taskId = startAsyncActivity(handlers.taskLabel || 'Streaming EduPulse AI...', {
+    suppressGlobalVideo,
+  });
+  const startFetch = async (forceRefresh: boolean, targetUrl: string) => {
     const idToken = await currentUser.getIdToken(forceRefresh);
-    return fetch(endpoint, {
+    return fetch(targetUrl, {
       method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
       headers: {
+        Accept: 'text/event-stream, application/json',
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
@@ -767,57 +1082,121 @@ export async function callServerAIStream(
     });
   };
 
-  let res = await startFetch(false);
-  if (res.status === 401) {
-    res = await startFetch(true);
-  }
-
-  if (!res.ok) {
-    const raw = await res.text();
-    let msg = `AI stream failed (${res.status})`;
-    try {
-      const parsed = JSON.parse(raw) as { error?: string };
-      if (parsed.error) msg = parsed.error;
-    } catch {
-      if (raw) msg = raw.slice(0, 180);
+  try {
+    let res = await startFetch(false, endpoint);
+    if (res.status === 401) {
+      res = await startFetch(true, endpoint);
     }
-    throw new Error(msg);
-  }
 
-  if (!res.body) {
-    throw new Error('Streaming response body unavailable in this browser.');
-  }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok) {
+      const raw = await res.text();
+      let msg = `AI stream failed (${res.status})`;
+      try {
+        const parsed = JSON.parse(raw) as { error?: string };
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        if (raw) msg = summarizeNonJsonBody(raw) || raw.slice(0, 180);
+      }
+      throw new Error(msg);
+    }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
+    const fallbackToUnary = async () => {
+      const unaryEndpoint = endpoint.replace(/-stream$/, '');
+      const resJson = await callServerAI<{
+        reply?: string | { answer?: string; summary?: string };
+        text?: string;
+        citations?: AICitation[];
+      }>(unaryEndpoint, payload, { suppressGlobalVideo });
+      const resolvedReply =
+        typeof resJson.reply === 'string'
+          ? resJson.reply
+          : resJson.reply?.answer || resJson.reply?.summary || '';
+      const fullText = resolvedReply || resJson.text || '';
+      if (fullText) {
+        handlers.onDelta(fullText);
+      }
+      if (Array.isArray(resJson.citations)) {
+        handlers.onCitations?.(resJson.citations);
+      }
+    };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split('\n\n');
-    buffer = frames.pop() || '';
-    for (const frame of frames) {
-      const lines = frame.split('\n');
-      for (const line of lines) {
-        if (!line.startsWith('data:')) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr) continue;
-        let evt: { type?: string; text?: string; citations?: AICitation[]; error?: string };
-        try {
-          evt = JSON.parse(jsonStr);
-        } catch {
-          continue;
-        }
-        if (evt.type === 'delta' && evt.text) {
-          handlers.onDelta(evt.text);
-        } else if (evt.type === 'citations' && Array.isArray(evt.citations)) {
-          handlers.onCitations?.(evt.citations);
-        } else if (evt.type === 'error') {
-          throw new Error(evt.error || 'AI stream interrupted.');
+    if (contentType.includes('text/html') || !res.body) {
+      await fallbackToUnary();
+      return;
+    }
+
+    if (contentType.includes('application/json')) {
+      const rawJson = await res.text();
+      const parsed = JSON.parse(rawJson) as { reply?: string; text?: string; citations?: AICitation[]; error?: string };
+      if (parsed.error) throw new Error(parsed.error);
+      if (parsed.reply || parsed.text) handlers.onDelta(parsed.reply || parsed.text || '');
+      if (Array.isArray(parsed.citations)) handlers.onCitations?.(parsed.citations);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let receivedDeltaCount = 0;
+    let capturedError = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (receivedDeltaCount === 0 && looksLikeHtmlPayload(buffer, contentType)) {
+        await reader.cancel().catch(() => {});
+        await fallbackToUnary();
+        return;
+      }
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        const lines = frame.split('\n');
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          let evt: { type?: string; text?: string; citations?: AICitation[]; error?: string };
+          try {
+            evt = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+          if (evt.type === 'delta' && evt.text) {
+            receivedDeltaCount += 1;
+            handlers.onDelta(evt.text);
+          } else if (evt.type === 'citations' && Array.isArray(evt.citations)) {
+            handlers.onCitations?.(evt.citations);
+          } else if (evt.type === 'error') {
+            capturedError = evt.error || 'AI stream interrupted.';
+          }
         }
       }
     }
+
+    if (capturedError) {
+      throw new Error(capturedError);
+    }
+    if (receivedDeltaCount === 0 && !handlers.signal?.aborted) {
+      await fallbackToUnary();
+    }
+  } catch (err: unknown) {
+    if (!handlers.signal?.aborted && isConnectivityOrServerFailure(err)) {
+      reportPortalError({
+        title: 'AI Tutor Connection Lost',
+        message:
+          err instanceof Error
+            ? `${err.message} Check your Wi-Fi or contact Campus IT Support.`
+            : 'Unable to maintain AI Tutor connection. Check your Wi-Fi or contact Campus IT Support.',
+        code: 'AI_STREAM_NET_ERR',
+        category: 'NETWORK',
+        source: endpoint,
+      });
+    }
+    throw err;
+  } finally {
+    endAsyncActivity(taskId);
   }
 }

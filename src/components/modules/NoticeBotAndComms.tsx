@@ -11,6 +11,8 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Users,
+  Video,
 } from 'lucide-react';
 import {
   callServerAI,
@@ -21,12 +23,16 @@ import {
 import { createRecord, deleteRecord } from '../../lib/firestoreService';
 import { todayIso } from '../../lib/holidays';
 import {
+  createGoogleMeetSpace,
   GmailSummary,
   GoogleChatMessage,
   GoogleChatSpace,
+  GoogleContactItem,
   listChatMessages,
   listChatSpaces,
+  listGoogleContacts,
   listRecentGmailMessages,
+  searchGoogleContactsAndDirectory,
   sendChatMessage,
   sendGmailMessage,
 } from '../../lib/workspace';
@@ -84,6 +90,13 @@ export const NoticeBotAndComms: React.FC<
   const [chatInput, setChatInput] = useState('');
   const [sendingGmail, setSendingGmail] = useState(false);
   const [sendingChat, setSendingChat] = useState(false);
+
+  // Google Contacts & Google Meet integration
+  const [contactsOpen, setContactsOpen] = useState(false);
+  const [contactQuery, setContactQuery] = useState('');
+  const [contactResults, setContactResults] = useState<GoogleContactItem[]>([]);
+  const [contactsLoading, setContactsLoading] = useState(false);
+  const [creatingMeetLink, setCreatingMeetLink] = useState(false);
 
   const handleNoticeBotRun = async () => {
     if (user.status !== 'ACTIVE' || !isStaff) {
@@ -252,6 +265,70 @@ export const NoticeBotAndComms: React.FC<
           );
         } finally {
           setSendingGmail(false);
+        }
+      },
+    });
+  };
+
+  const handleSearchContacts = async (queryOverride?: string) => {
+    setContactsLoading(true);
+    try {
+      const q = (queryOverride ?? contactQuery).trim();
+      let list: GoogleContactItem[];
+      try {
+        list = q ? await searchGoogleContactsAndDirectory(q) : await listGoogleContacts(20);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+          await connectWorkspaceScopes('contacts');
+          list = q ? await searchGoogleContactsAndDirectory(q) : await listGoogleContacts(20);
+        } else {
+          throw err;
+        }
+      }
+      setContactResults(list);
+      setContactsOpen(true);
+      notify(`Loaded ${list.length} Google Contact(s).`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to load Google Contacts.', 'error');
+    } finally {
+      setContactsLoading(false);
+    }
+  };
+
+  const handleInsertMeetRoomToComms = () => {
+    askConfirm({
+      title: 'Create Google Meet Link',
+      description: 'Generate a live Google Meet room and insert the join URL into your email draft?',
+      confirmLabel: 'Create & Insert Meet Link',
+      onConfirm: async () => {
+        setCreatingMeetLink(true);
+        try {
+          let space;
+          try {
+            space = await createGoogleMeetSpace({ accessType: 'TRUSTED' });
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('meet');
+              space = await createGoogleMeetSpace({ accessType: 'TRUSTED' });
+            } else {
+              throw err;
+            }
+          }
+          if (space.meetingUri) {
+            setMailBody((prev) =>
+              prev.trim()
+                ? `${prev.trim()}\n\nJoin Google Meet: ${space.meetingUri}`
+                : `Join Google Meet: ${space.meetingUri}`
+            );
+            if (!mailSubject.trim()) {
+              setMailSubject('School Google Meet Invitation');
+            }
+            notify(`Inserted Google Meet link (${space.meetingCode || 'ready'}).`, 'success');
+          }
+        } catch (err: unknown) {
+          notify(err instanceof Error ? err.message : 'Could not create Google Meet room.', 'error');
+        } finally {
+          setCreatingMeetLink(false);
         }
       },
     });
@@ -730,9 +807,87 @@ export const NoticeBotAndComms: React.FC<
             onSubmit={handleSendGmail}
             className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
           >
-            <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-              Send Email via Gmail (Confirmation Required)
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Send Email via Gmail (Confirmation Required)
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={contactsLoading}
+                  onClick={() => void handleSearchContacts()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Users className="h-3 w-3 text-blue-600" />
+                  <span>{contactsLoading ? 'Loading...' : 'Google Contacts'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={creatingMeetLink}
+                  onClick={handleInsertMeetRoomToComms}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                >
+                  <Video className="h-3 w-3" />
+                  <span>{creatingMeetLink ? 'Creating...' : 'Add Meet Link'}</span>
+                </button>
+              </div>
+            </div>
+
+            {contactsOpen && (
+              <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50/50 p-3 text-xs dark:border-blue-900/50 dark:bg-blue-950/20">
+                <div className="flex items-center gap-2">
+                  <input
+                    value={contactQuery}
+                    onChange={(e) => setContactQuery(e.target.value)}
+                    placeholder="Search Google Contacts & School Directory..."
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    disabled={contactsLoading}
+                    onClick={() => void handleSearchContacts(contactQuery)}
+                    className="rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+                  >
+                    Search
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setContactsOpen(false)}
+                    className="text-[11px] text-slate-500 hover:text-slate-800"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="mt-2 max-h-36 space-y-1 overflow-y-auto">
+                  {contactResults.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">No contacts matched with an email address.</div>
+                  ) : (
+                    contactResults
+                      .filter((c) => c.email)
+                      .map((c) => (
+                        <button
+                          key={c.resourceName}
+                          type="button"
+                          onClick={() => {
+                            setMailTo(c.email);
+                            setContactsOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between rounded-lg bg-white px-2.5 py-1.5 text-left text-[11px] hover:bg-blue-50 dark:bg-slate-900 dark:hover:bg-slate-800"
+                        >
+                          <span className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                            {c.displayName}
+                            {c.organization ? ` · ${c.organization}` : ''}
+                          </span>
+                          <span className="ml-2 shrink-0 font-mono text-blue-600 dark:text-blue-400">
+                            {c.email}
+                          </span>
+                        </button>
+                      ))
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="mt-3 space-y-2.5 text-xs">
               <input
                 type="email"

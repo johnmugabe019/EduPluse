@@ -51,8 +51,12 @@ import {
   SchoolVerificationMethod,
   SchoolVisibilityMode,
 } from '../../types/academic';
-import { GlobalSchoolsMap } from '../GlobalSchoolsMap';
-import { IllustratedEmptyState, MemphisIllustration, SkeletonCardGrid } from '../MemphisIllustration';
+import { isPersonalDomain } from '../../lib/policyEngine';
+import { GlobalSchoolsMap, MapSearchAreaPayload } from '../GlobalSchoolsMap';
+import {
+  IllustratedEmptyState,
+  SkeletonCardGrid,
+} from '../MemphisIllustration';
 
 interface GlobalSchoolsViewProps extends ModuleContextProps {
   schools: School[];
@@ -358,21 +362,7 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
         if (vis === 'UNLISTED_INVITE_ONLY') return false;
         if (vis === 'PRIVATE_PORTAL') {
           const dom = (user.orgDomain || '').toLowerCase();
-          if (user.role === 'STUDENT') {
-    return (
-      <div className="glass-card p-8 text-center">
-        <ShieldCheck className="mx-auto h-8 w-8 text-slate-400" />
-        <h3 className="mt-3 font-display text-lg font-bold text-slate-900 dark:text-white">
-          Staff Directory Access
-        </h3>
-        <p className="mx-auto mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
-          The Global Schools Directory and Partnership Outreach Console is available exclusively to verified Teachers and School Administrators.
-        </p>
-      </div>
-    );
-  }
-
-  return (
+          return (
             Boolean(dom) &&
             ((s.domain || '').toLowerCase() === dom ||
               (s.verifiedDomains || []).some((d) => d.toLowerCase() === dom))
@@ -403,7 +393,7 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
     countryRaw: string,
     tFilter: DirectoryTypeFilter,
     signal?: AbortSignal,
-    areaCoords?: { lat: number; lng: number; radius: number },
+    areaCoords?: MapSearchAreaPayload,
     areaRaw = areaQuery,
     targetPage = 1,
     append = false
@@ -452,6 +442,12 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
         params.set('lat', String(areaCoords.lat));
         params.set('lng', String(areaCoords.lng));
         params.set('radius', String(areaCoords.radius));
+        if (areaCoords.bounds) {
+          params.set('south', String(areaCoords.bounds.south));
+          params.set('west', String(areaCoords.bounds.west));
+          params.set('north', String(areaCoords.bounds.north));
+          params.set('east', String(areaCoords.bounds.east));
+        }
       }
       const res = await fetch(`/api/schools/search?${params.toString()}`, { signal });
       const json = (await res.json()) as {
@@ -1081,16 +1077,94 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
         s.name.toLowerCase() === item.name.toLowerCase()
     );
 
+  const visibleMapSchools = useMemo(() => {
+    const seenKeys = new Set<string>();
+    const combined: GlobalSchoolResult[] = [];
+
+    globalResults.forEach((item) => {
+      const match = partnerMatchForGlobal(item);
+      const entry = match ? { ...item, partnerSchool: match } : item;
+      const k = (entry.externalId || entry.name).toLowerCase();
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        combined.push(entry);
+      }
+    });
+
+    schools.forEach((sch) => {
+      if (
+        sch.status === 'ARCHIVED' ||
+        typeof sch.latitude !== 'number' ||
+        typeof sch.longitude !== 'number'
+      ) {
+        return;
+      }
+      const alreadyMatched = combined.some(
+        (c) =>
+          c.partnerSchool?.id === sch.id ||
+          (sch.domain && (c.domain || '').toLowerCase() === sch.domain.toLowerCase()) ||
+          c.name.toLowerCase() === sch.name.toLowerCase()
+      );
+      if (!alreadyMatched) {
+        combined.push({
+          externalId: `partner_${sch.id}`,
+          name: sch.name,
+          country: sch.country || 'Global',
+          city: sch.city || '',
+          domain: sch.domain || '',
+          latitude: sch.latitude,
+          longitude: sch.longitude,
+          ownershipCategory: sch.ownershipCategory || 'PARTNER',
+          institutionType: sch.curriculum || 'partner_school',
+          code: sch.code,
+          source: 'EDUPULSE_PARTNER',
+          partnerSchool: sch,
+          recommendedPrivacyFramework: sch.privacyFramework || 'GLOBAL_STANDARD',
+        });
+      }
+    });
+
+    if (typeFilter === 'partners') {
+      return combined.filter((item) => Boolean(item.partnerSchool));
+    }
+    if (typeFilter === 'public_national') {
+      return combined.filter((item) => item.ownershipCategory !== 'PRIVATE_INDEPENDENT');
+    }
+    if (typeFilter === 'private_international') {
+      return combined.filter(
+        (item) =>
+          item.ownershipCategory === 'PRIVATE_INDEPENDENT' ||
+          /private|international|academy|notre dame|hope haven/i.test(item.name)
+      );
+    }
+    if (typeFilter === 'university') {
+      return combined.filter((item) => item.ownershipCategory === 'UNIVERSITY_HIGHER_ED');
+    }
+    return combined;
+  }, [globalResults, schools, typeFilter]);
+
+  if (user.role === 'STUDENT') {
+    return (
+      <div className="glass-card p-8 text-center">
+        <ShieldCheck className="mx-auto h-8 w-8 text-slate-400" />
+        <h3 className="mt-3 font-display text-lg font-bold text-slate-900 dark:text-white">
+          Staff Directory Access
+        </h3>
+        <p className="mx-auto mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
+          The Global Schools Directory and Partnership Outreach Console is available exclusively to verified Teachers and School Administrators.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {/* Hero Banner */}
       <div className="glass-card flex flex-wrap items-center justify-between gap-5 p-6">
         <div className="flex items-center gap-4">
-          <MemphisIllustration
-            scene="global_schools"
-            className="hidden h-24 w-32 shrink-0 sm:block"
-            imgClassName="h-full w-full object-contain bg-white p-1"
-          />
+          <div className={`hidden h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 sm:flex dark:border-slate-700 dark:bg-slate-800/80`}>
+            <Globe className={`h-7 w-7 ${palette.primaryText}`} />
+          </div>
           <div>
             <div className={`text-xs font-semibold uppercase tracking-wider ${palette.primaryText}`}>
               Worldwide Institution Network · Live Partnership Outreach
@@ -1635,16 +1709,17 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
         )}
       </div>
 
-      {/* Worldwide Interactive Google Map School Locator */}
+      {/* Worldwide Interactive Google Map School Locator & Floating School Picker */}
       <GlobalSchoolsMap
-        schools={globalResults.map((item) => {
-          const match = partnerMatchForGlobal(item);
-          return match ? { ...item, partnerSchool: match } : item;
-        })}
+        schools={visibleMapSchools}
+        partnerSchools={schools}
         selectedSchool={selectedMapSchool}
         areaCenter={areaCenter}
         areaLabel={areaLabel}
+        activeTypeFilter={typeFilter}
+        onChangeTypeFilter={(f) => setTypeFilter(f)}
         onSelectSchool={(school) => setSelectedMapSchool(school)}
+        onClearSelection={() => setSelectedMapSchool(null)}
         onRequestPartnership={(school) => openRequestFromGlobal(school)}
         onConnectPartner={(school) => {
           if (school.partnerSchool) {
@@ -1652,12 +1727,19 @@ export const GlobalSchoolsView: React.FC<GlobalSchoolsViewProps> = ({
             setConnectAgreed(false);
           }
         }}
+        onAddToPartnership={(school) => handleAdminAddPartner(school)}
         onCrawlSchool={(school) => void handleCrawlSchool(school)}
+        isAdmin={isAdmin}
+        addingPartnerId={addingDirectoryId}
         onSearchArea={(coords) => {
+          const nextType = typeFilter === 'partners' ? 'all' : typeFilter;
+          if (typeFilter === 'partners') {
+            setTypeFilter('all');
+          }
           void runLiveGlobalSearch(
             queryText,
             countryFilter,
-            typeFilter === 'partners' ? 'all' : typeFilter,
+            nextType,
             undefined,
             coords,
             ''

@@ -50,7 +50,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { doc, getDoc, onSnapshot, serverTimestamp, setDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, QueryConstraint, serverTimestamp, setDoc, where } from 'firebase/firestore';
 import {
   auth,
   connectWorkspaceScopes,
@@ -77,7 +77,13 @@ import {
   stopRepeatingBellAlarm,
   triggerMobileBellVibration,
 } from '../lib/bellAudio';
-import { createRecord, resolveEmailPrivilegeId, subscribeCollection, updateRecord } from '../lib/firestoreService';
+import {
+  createRecord,
+  normalizeDomainFromEmail,
+  resolveEmailPrivilegeId,
+  subscribeCollection,
+  updateRecord,
+} from '../lib/firestoreService';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
   evaluateAccessPolicy,
@@ -98,12 +104,14 @@ import {
   AttendanceAuditLog,
   AttendanceRecord,
   AttendanceSession,
+  AttendanceSessionSecret,
   AuditLogEntry,
   BellRingtoneId,
   BorrowingRecord,
   CalendarNote,
   CalendarReminder,
   ClassChatMessage,
+  ClassLeaderboardEntry,
   Club,
   CounselorMarker,
   DriveFileType,
@@ -114,6 +122,7 @@ import {
   DriveResource,
   DriveSavedCopy,
   Enrollment,
+  Gradebook,
   GradeRecord,
   GraderPromotion,
   InnovationProject,
@@ -149,6 +158,7 @@ import { ModuleErrorBoundary } from './ErrorBoundary';
 import { HomeAccountGateModal } from './HomeAccountGateModal';
 import { MemphisIllustration } from './MemphisIllustration';
 import { OfflineIndicator, PWAInstallButton } from './PWAComponents';
+import { PostSignInWelcomeModal } from './PortalStatusOverlays';
 import { PrintableReportModal } from './PrintableReportModal';
 import { PrivateNotesPadDrawer } from './PrivateNotesPadDrawer';
 import { LegalDocumentContent } from './PublicPages';
@@ -332,8 +342,18 @@ export const PortalShell: React.FC<{
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [assessments, setAssessments] = useState<Assessment[]>([]);
+  const [gradebooks, setGradebooks] = useState<Gradebook[]>([]);
   const [grades, setGrades] = useState<GradeRecord[]>([]);
+  const [classLeaderboardEntries, setClassLeaderboardEntries] = useState<ClassLeaderboardEntry[]>([]);
+  const [showWelcomeModal, setShowWelcomeModal] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem(`edupulse_welcomed_${user.uid}`) !== '1';
+    } catch {
+      return true;
+    }
+  });
   const [attendanceSessions, setAttendanceSessions] = useState<AttendanceSession[]>([]);
+  const [attendanceSessionSecrets, setAttendanceSessionSecrets] = useState<AttendanceSessionSecret[]>([]);
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [attendanceAuditLogs, setAttendanceAuditLogs] = useState<AttendanceAuditLog[]>([]);
   const [books, setBooks] = useState<LibraryBook[]>([]);
@@ -524,6 +544,42 @@ export const PortalShell: React.FC<{
       };
     }
     const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
+    const effectiveDomain = normalizeDomainFromEmail(user.orgDomain || user.email);
+
+    const subscribeMergedCollection = <T extends { id: string }>(
+      collectionName: string,
+      querySets: QueryConstraint[][],
+      onData: (items: T[]) => void
+    ) => {
+      const bucketMap = new Map<number, T[]>();
+      const emitMerged = () => {
+        const merged = new Map<string, T>();
+        querySets.forEach((_, idx) => {
+          (bucketMap.get(idx) || []).forEach((item) => {
+            merged.set(item.id, item);
+          });
+        });
+        onData(Array.from(merged.values()));
+      };
+      querySets.forEach((constraints, idx) => {
+        unsubs.push(
+          onSnapshot(
+            query(collection(db, collectionName), ...constraints),
+            (snap) => {
+              bucketMap.set(
+                idx,
+                snap.docs.map((d) => ({ ...(d.data() as T), id: d.id }))
+              );
+              emitMerged();
+            },
+            (err) => {
+              console.warn(`[EduPulse] Scoped subscription (${collectionName}#${idx}):`, err.message);
+            }
+          )
+        );
+      });
+    };
+
     unsubs.push(
       subscribeCollection<PrivateNote>('privateNotes', [where('uid', '==', user.uid)], setPrivateNotes)
     );
@@ -544,7 +600,53 @@ export const PortalShell: React.FC<{
         setArcadeScores
       )
     );
-    unsubs.push(subscribeCollection<SchoolClass>('classes', [where('status', 'in', ['ACTIVE', 'ARCHIVED'])], setClasses));
+
+    if (user.role === 'ADMINISTRATOR') {
+      unsubs.push(subscribeCollection<SchoolClass>('classes', [], setClasses));
+      unsubs.push(subscribeCollection<Gradebook>('gradebooks', [], setGradebooks));
+      unsubs.push(subscribeCollection<ClassLeaderboardEntry>('classLeaderboardEntries', [], setClassLeaderboardEntries));
+    } else {
+      const classQueries: QueryConstraint[][] = [
+        [where('allowedDomains', 'array-contains', effectiveDomain)],
+        [where('invitedStudentIds', 'array-contains', user.uid)],
+        [where('visibilityScope', '==', 'PUBLIC')],
+      ];
+      if (user.role === 'TEACHER') {
+        classQueries.push([where('teacherId', '==', user.uid)]);
+      }
+      subscribeMergedCollection<SchoolClass>('classes', classQueries, setClasses);
+
+      const gradebookQueries: QueryConstraint[][] = [
+        [where('allowedDomains', 'array-contains', effectiveDomain)],
+        [where('invitedStudentIds', 'array-contains', user.uid)],
+      ];
+      if (user.role === 'TEACHER') {
+        gradebookQueries.push([where('teacherId', '==', user.uid)]);
+      }
+      subscribeMergedCollection<Gradebook>('gradebooks', gradebookQueries, setGradebooks);
+
+      if (user.role === 'TEACHER') {
+        subscribeMergedCollection<ClassLeaderboardEntry>(
+          'classLeaderboardEntries',
+          [
+            [where('updatedBy', '==', user.uid)],
+            [where('allowedDomains', 'array-contains', effectiveDomain)],
+          ],
+          setClassLeaderboardEntries
+        );
+      } else {
+        subscribeMergedCollection<ClassLeaderboardEntry>(
+          'classLeaderboardEntries',
+          [
+            [where('studentId', '==', user.uid)],
+            [where('allowedDomains', 'array-contains', effectiveDomain)],
+            [where('invitedStudentIds', 'array-contains', user.uid)],
+          ],
+          setClassLeaderboardEntries
+        );
+      }
+    }
+
     unsubs.push(subscribeCollection<Subject>('subjects', [where('code', '!=', '')], setSubjects));
     unsubs.push(subscribeCollection<AcademicYear>('academicYears', [where('isCurrent', 'in', [true, false])], setAcademicYears));
     unsubs.push(subscribeCollection<Term>('terms', [where('status', 'in', ['UPCOMING', 'ACTIVE', 'COMPLETED'])], setTerms));
@@ -552,7 +654,20 @@ export const PortalShell: React.FC<{
     unsubs.push(subscribeCollection<LabEquipment>('labEquipment', [where('category', 'in', ['Biology', 'Chemistry', 'Physics', 'Electronics'])], setLabEquipment));
     unsubs.push(subscribeCollection<Club>('clubs', [where('status', 'in', ['Recruiting', 'Active', 'Archived'])], setClubs));
     unsubs.push(subscribeCollection<SchoolEvent>('events', [where('category', 'in', ['Academics', 'Sports', 'Clubs', 'School Holiday', 'Urgent'])], setEvents));
-    unsubs.push(subscribeCollection<AttendanceSession>('attendanceSessions', [where('status', 'in', ['OPEN', 'CLOSED'])], setAttendanceSessions));
+    if (isStaff) {
+      unsubs.push(subscribeCollection<AttendanceSession>('attendanceSessions', [where('status', 'in', ['OPEN', 'CLOSED'])], setAttendanceSessions));
+      unsubs.push(subscribeCollection<AttendanceSessionSecret>('attendanceSessionSecrets', [], setAttendanceSessionSecrets));
+    } else {
+      subscribeMergedCollection<AttendanceSession>(
+        'attendanceSessions',
+        [
+          [where('allowedDomains', 'array-contains', effectiveDomain)],
+          [where('invitedStudentIds', 'array-contains', user.uid)],
+        ],
+        setAttendanceSessions
+      );
+      setAttendanceSessionSecrets([]);
+    }
 
     unsubs.push(
       subscribeCollection<CalendarNote>(
@@ -797,11 +912,23 @@ export const PortalShell: React.FC<{
           setSubmissions(items.filter((s) => !scopeCampusId || !s.schoolId || s.schoolId === scopeCampusId))
         )
       );
-      unsubs.push(
-        subscribeCollection<GradeRecord>('grades', [], (items) =>
-          setGrades(items.filter((g) => !scopeCampusId || !g.schoolId || g.schoolId === scopeCampusId))
-        )
-      );
+      if (user.role === 'ADMINISTRATOR') {
+        unsubs.push(
+          subscribeCollection<GradeRecord>('grades', [], (items) =>
+            setGrades(items.filter((g) => !scopeCampusId || !g.schoolId || g.schoolId === scopeCampusId))
+          )
+        );
+      } else {
+        subscribeMergedCollection<GradeRecord>(
+          'grades',
+          [
+            [where('recordedBy', '==', user.uid)],
+            [where('orgDomain', '==', effectiveDomain)],
+          ],
+          (items) =>
+            setGrades(items.filter((g) => !scopeCampusId || !g.schoolId || g.schoolId === scopeCampusId))
+        );
+      }
       unsubs.push(
         subscribeCollection<GraderPromotion>('gradersPromotions', [], (items) =>
           setGradersPromotions(items.filter((p) => !scopeCampusId || !p.schoolId || p.schoolId === scopeCampusId))
@@ -915,6 +1042,80 @@ export const PortalShell: React.FC<{
       unsubs.forEach((u) => u());
     };
   }, [user, gateBlocked]);
+
+  // Reset welcome dialog check whenever signed-in user changes
+  useEffect(() => {
+    try {
+      setShowWelcomeModal(window.sessionStorage.getItem(`edupulse_welcomed_${user.uid}`) !== '1');
+    } catch {
+      setShowWelcomeModal(true);
+    }
+  }, [user.uid]);
+
+  // Hydrate any enrolled classes or gradebooks for invited join-code students outside same domain
+  useEffect(() => {
+    if (!user || user.role !== 'STUDENT' || gateBlocked) return;
+    const knownClassIds = new Set(classes.map((c) => c.id));
+    const missingClassIds = enrollments
+      .filter((e) => e.studentId === user.uid && e.status === 'ACTIVE' && e.classId && !knownClassIds.has(e.classId))
+      .map((e) => e.classId);
+
+    const knownGradebookIds = new Set(gradebooks.map((g) => g.id));
+    const missingGradebookIds = Array.from(
+      new Set(
+        grades
+          .filter((g) => g.studentId === user.uid && g.gradebookId && !knownGradebookIds.has(g.gradebookId))
+          .map((g) => g.gradebookId as string)
+      )
+    );
+
+    if (missingClassIds.length === 0 && missingGradebookIds.length === 0) return;
+
+    let cancelled = false;
+    if (missingClassIds.length > 0) {
+      Promise.all(
+        missingClassIds.map((cid) =>
+          getDoc(doc(db, 'classes', cid))
+            .then((snap) => (snap.exists() ? ({ ...(snap.data() as SchoolClass), id: snap.id }) : null))
+            .catch(() => null)
+        )
+      ).then((loaded) => {
+        if (cancelled) return;
+        const valid = loaded.filter((c): c is SchoolClass => Boolean(c));
+        if (valid.length > 0) {
+          setClasses((prev) => {
+            const map = new Map(prev.map((p) => [p.id, p]));
+            valid.forEach((v) => map.set(v.id, v));
+            return Array.from(map.values());
+          });
+        }
+      });
+    }
+
+    if (missingGradebookIds.length > 0) {
+      Promise.all(
+        missingGradebookIds.map((gid) =>
+          getDoc(doc(db, 'gradebooks', gid))
+            .then((snap) => (snap.exists() ? ({ ...(snap.data() as Gradebook), id: snap.id }) : null))
+            .catch(() => null)
+        )
+      ).then((loaded) => {
+        if (cancelled) return;
+        const valid = loaded.filter((g): g is Gradebook => Boolean(g));
+        if (valid.length > 0) {
+          setGradebooks((prev) => {
+            const map = new Map(prev.map((p) => [p.id, p]));
+            valid.forEach((v) => map.set(v.id, v));
+            return Array.from(map.values());
+          });
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, gateBlocked, enrollments, classes, grades, gradebooks]);
 
   // Resolve any KEY_ONLY Hope Drive networks the user has subscribed to
   useEffect(() => {
@@ -1581,15 +1782,32 @@ export const PortalShell: React.FC<{
               >
                 <Menu className="h-5 w-5" />
               </button>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 truncate text-xs text-slate-500 dark:text-slate-400">
-                  <span className="truncate">
-                    {activeTeacherClass ? activeTeacherClass.name : user.schoolName || 'EduPulse Inter-School'}
-                  </span>
-                  <span className="text-slate-300 dark:text-slate-600">/</span>
-                  <span className="truncate font-semibold text-slate-900 dark:text-white">
-                    {activeNavLabel}
-                  </span>
+              <div className="flex min-w-0 items-center gap-2.5">
+                {!isHomeAccount && (
+                  <BrandLogo
+                    src={activeSchoolBrand.src}
+                    alt={activeSchoolBrand.alt}
+                    fallbackSrc={EDUPULSE_LOGO_SRC}
+                    schoolName={activeSchoolBrand.schoolName}
+                    schoolCode={effectivePermissions.matchedSchool?.code}
+                    className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 bg-white p-0.5 object-contain shadow-xs dark:border-slate-700"
+                  />
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 truncate text-xs text-slate-500 dark:text-slate-400">
+                    <span className="truncate">
+                      {activeTeacherClass ? activeTeacherClass.name : user.schoolName || 'EduPulse Inter-School'}
+                    </span>
+                    <span className="text-slate-300 dark:text-slate-600">/</span>
+                    <span className="truncate font-semibold text-slate-900 dark:text-white">
+                      {activeNavLabel}
+                    </span>
+                  </div>
+                  {!isHomeAccount && effectivePermissions.orgDomain && (
+                    <div className="truncate font-mono text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      Verified Domain · {effectivePermissions.orgDomain}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2063,6 +2281,12 @@ export const PortalShell: React.FC<{
                 classes={classes}
                 subjects={subjects}
                 enrollments={enrollments}
+                assignments={assignments}
+                assessments={assessments}
+                submissions={submissions}
+                grades={grades}
+                gradebooks={gradebooks}
+                leaderboardEntries={classLeaderboardEntries}
                 allUsers={allUsers}
                 schools={schools}
                 onNavigateTab={setActiveTab}
@@ -2078,6 +2302,10 @@ export const PortalShell: React.FC<{
                 classes={classes}
                 assignments={assignments}
                 submissions={submissions}
+                enrollments={enrollments}
+                assessments={assessments}
+                grades={grades}
+                allUsers={allUsers}
               />
             )}
 
@@ -2089,9 +2317,11 @@ export const PortalShell: React.FC<{
                 askConfirm={setConfirmDialog}
                 schools={schools}
                 classes={classes}
+                gradebooks={gradebooks}
                 assessments={assessments}
                 grades={grades}
                 submissions={submissions}
+                enrollments={enrollments}
                 allUsers={allUsers}
                 promotions={gradersPromotions}
                 transcripts={transcriptRecords}
@@ -2264,6 +2494,7 @@ export const PortalShell: React.FC<{
               subjects={subjects}
               enrollments={enrollments}
               sessions={attendanceSessions}
+              sessionSecrets={attendanceSessionSecrets}
               records={attendanceRecords}
               auditLogs={attendanceAuditLogs}
               allUsers={allUsers}
@@ -2383,7 +2614,7 @@ export const PortalShell: React.FC<{
                     <MemphisIllustration
                       scene="welcome"
                       className="hidden h-16 w-24 shrink-0 sm:block"
-                      imgClassName="h-full w-full object-contain bg-white p-1"
+                      imgClassName="h-full w-full object-cover"
                     />
                   </div>
                 </div>
@@ -3257,6 +3488,24 @@ export const PortalShell: React.FC<{
         attendanceRecords={attendanceRecords}
         allUsers={allUsers}
         transcripts={transcriptRecords}
+      />
+
+      <PostSignInWelcomeModal
+        user={user}
+        open={showWelcomeModal && !gateBlocked}
+        classCount={
+          user.role === 'STUDENT'
+            ? enrollments.filter((e) => e.studentId === user.uid && e.status === 'ACTIVE').length || classes.length
+            : classes.length
+        }
+        onContinue={() => {
+          try {
+            window.sessionStorage.setItem(`edupulse_welcomed_${user.uid}`, '1');
+          } catch {
+            // Ignore restricted storage contexts
+          }
+          setShowWelcomeModal(false);
+        }}
       />
 
       <OfflineIndicator />

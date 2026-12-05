@@ -27,6 +27,8 @@ import {
   TranscriptRecord,
   UserProfile,
 } from '../../types/academic';
+import { CorporateMemphisCharacterScene, DomainCharacterBrand } from '../MemphisIllustration';
+import { isPersonalDomain } from '../../lib/policyEngine';
 
 interface GradersSystemPanelProps extends ModuleContextProps {
   schools: School[];
@@ -350,51 +352,74 @@ export const GradersSystemPanel: React.FC<GradersSystemPanelProps> = ({
   return (
     <div className="space-y-6">
       {/* Header & Campus Scope Controls */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${palette.softBg}`}>
-              <ShieldCheck className={`h-5 w-5 ${palette.primaryText}`} />
-            </div>
-            <div>
-              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Secured Graders System · Cohort Promotions &amp; Verified GPA Transcripts
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Campus-isolated grade promotion approvals, cryptographic SHA-256 transcript seals, and printable report cards.
-              </p>
-            </div>
-          </div>
+      {(() => {
+        const activeCampus =
+          schools.find((s) => s.id === (campusFilter || user.schoolId)) ||
+          schools.find((s) => s.id === user.schoolId);
+        const userDomain = user.orgDomain || (user.email.includes('@') ? user.email.split('@')[1] : '');
+        const gradersBrand: DomainCharacterBrand | undefined =
+          activeCampus || (userDomain && !isPersonalDomain(userDomain))
+            ? {
+                schoolName: activeCampus?.name || user.schoolName,
+                domain: activeCampus?.domain || userDomain,
+                code: activeCampus?.code,
+                accentColor: activeCampus?.brandAccentColor,
+                isCustomDomain: Boolean(activeCampus || !isPersonalDomain(userDomain)),
+              }
+            : undefined;
+        return (
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <CorporateMemphisCharacterScene
+                  pose="graders"
+                  domainBrand={gradersBrand}
+                  className="hidden h-22 w-40 shrink-0 sm:block"
+                />
+                <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl sm:hidden ${palette.softBg}`}>
+                  <ShieldCheck className={`h-5 w-5 ${palette.primaryText}`} />
+                </div>
+                <div>
+                  <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                    Secured Graders System · Cohort Promotions &amp; Verified GPA Transcripts
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Campus-isolated grade promotion approvals, cryptographic SHA-256 transcript seals, and printable report cards.
+                  </p>
+                </div>
+              </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {isAdmin && schools.length > 0 && (
-              <select
-                aria-label="Filter campus"
-                value={campusFilter}
-                onChange={(e) => setCampusFilter(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-950"
-              >
-                <option value="">All Campuses</option>
-                {schools.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            {onOpenReportModal && (
-              <button
-                type="button"
-                onClick={onOpenReportModal}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-semibold text-white ${palette.primaryBg} ${palette.primaryHover}`}
-              >
-                <Printer className="h-3.5 w-3.5" />
-                <span>Print Report Card</span>
-              </button>
-            )}
+              <div className="flex flex-wrap items-center gap-2">
+                {isAdmin && schools.length > 0 && (
+                  <select
+                    aria-label="Filter campus"
+                    value={campusFilter}
+                    onChange={(e) => setCampusFilter(e.target.value)}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="">All Campuses</option>
+                    {schools.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {onOpenReportModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenReportModal}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl px-4 py-2 text-xs font-semibold text-white ${palette.primaryBg} ${palette.primaryHover}`}
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    <span>Print Report Card</span>
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Staff Workspace: Student Evaluator, Promotion Proposal & Transcript Issuer */}
       {isStaff && (
@@ -764,9 +789,20 @@ export const GradersSystemPanel: React.FC<GradersSystemPanelProps> = ({
             );
           })}
           {visibleTranscripts.length === 0 && (
-            <p className="py-6 text-center text-xs text-slate-400">
-              No GPA transcripts issued yet. Select a student above to generate a signed transcript.
-            </p>
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 py-6 text-center dark:border-slate-800">
+              <CorporateMemphisCharacterScene
+                pose="graders"
+                domainBrand={{
+                  schoolName: user.schoolName,
+                  domain: user.orgDomain,
+                  isCustomDomain: Boolean(user.orgDomain && !isPersonalDomain(user.orgDomain)),
+                }}
+                className="h-28 w-48"
+              />
+              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+                No GPA transcripts issued yet. Select a student above to generate a signed transcript.
+              </p>
+            </div>
           )}
         </div>
       </div>

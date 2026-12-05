@@ -22,7 +22,8 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { callServerAI, connectWorkspaceScopes } from '../lib/firebase';
+import { callServerAI, callServerAIStream, connectWorkspaceScopes } from '../lib/firebase';
+import { optimizeScanImageDataUrl } from '../lib/imageOptimizer';
 import { formatBytesLabel } from '../lib/fileUpload';
 import {
   createPrivateNote,
@@ -33,9 +34,15 @@ import {
 } from '../lib/firestoreService';
 import { computeBufferFingerprint, saveBlobToVault } from '../lib/hopeDriveVault';
 import { todayIso } from '../lib/holidays';
+import { isPersonalDomain } from '../lib/policyEngine';
 import { RolePalette, ToastKind } from '../lib/roleTheme';
-import { exportToGoogleDoc, pushEventToGoogleCalendar } from '../lib/workspace';
+import {
+  createGoogleTask,
+  exportToGoogleDoc,
+  pushEventToGoogleCalendar,
+} from '../lib/workspace';
 import { PrivateNote, PrivateNoteCategory, UserProfile } from '../types/academic';
+import { CorporateMemphisCharacterScene } from './MemphisIllustration';
 
 const CATEGORY_OPTIONS: Array<{ value: PrivateNoteCategory; label: string }> = [
   { value: 'QUICK_PAD', label: 'Quick Pad' },
@@ -204,6 +211,7 @@ export const PrivateNotesPadDrawer: React.FC<{
   // Export state
   const [exportingDrive, setExportingDrive] = useState(false);
   const [exportingDocs, setExportingDocs] = useState(false);
+  const [exportingTask, setExportingTask] = useState(false);
   const [lastGoogleDocUrl, setLastGoogleDocUrl] = useState<string | null>(null);
 
   const selectedNote = useMemo(
@@ -452,10 +460,14 @@ export const PrivateNotesPadDrawer: React.FC<{
     }
     setAiLoading(true);
     try {
-      const res = await callServerAI<SmartAssistReply>('/api/ai/note-smart-assist', {
-        title: title.trim() || 'Private Study Note',
-        content: content.trim(),
-      });
+      const res = await callServerAI<SmartAssistReply>(
+        '/api/ai/note-smart-assist',
+        {
+          title: title.trim() || 'Private Study Note',
+          content: content.trim(),
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
       if (res.assist) {
         setAssistResult(res.assist);
         setFlippedCardIndices({});
@@ -484,19 +496,67 @@ export const PrivateNotesPadDrawer: React.FC<{
     const nextHistory = [...chatHistory, userTurn];
     setChatHistory(nextHistory);
     setChatBusy(true);
+
+    const wantsDiagram = mode === 'diagram' || /\b(diagram|flowchart|mind ?map|visual|chart|svg)\b/i.test(msg);
+    let streamedAssistantStarted = false;
+
     try {
+      const compactImg = images[0]?.dataUrl
+        ? await optimizeScanImageDataUrl(images[0].dataUrl, { maxDim: 896, quality: 0.7 })
+        : undefined;
+
+      if (!wantsDiagram) {
+        await callServerAIStream(
+          '/api/ai/note-chat-stream',
+          {
+            noteTitle: title.trim() || 'Private Note',
+            noteContent: content.trim(),
+            message: msg,
+            history: chatHistory.slice(-6).map((h) => ({ role: h.role, text: h.text })),
+            ...(compactImg ? { imageDataUrl: compactImg } : {}),
+          },
+          {
+            suppressGlobalVideo: true,
+            taskLabel: 'Streaming Notes AI...',
+            onDelta: (delta) => {
+              if (!delta) return;
+              if (!streamedAssistantStarted) {
+                streamedAssistantStarted = true;
+                setChatHistory((prev) => [...prev, { role: 'assistant', text: delta }]);
+              } else {
+                setChatHistory((prev) => {
+                  const copy = [...prev];
+                  const lastIdx = copy.length - 1;
+                  if (lastIdx >= 0 && copy[lastIdx].role === 'assistant') {
+                    copy[lastIdx] = { ...copy[lastIdx], text: copy[lastIdx].text + delta };
+                  }
+                  return copy;
+                });
+              }
+            },
+          }
+        );
+        if (streamedAssistantStarted) {
+          return;
+        }
+      }
+
       const res = await callServerAI<{
         reply: string;
         suggestedActions?: string[];
         diagramSvg?: string;
-      }>('/api/ai/note-chat', {
-        noteTitle: title.trim() || 'Private Note',
-        noteContent: content.trim(),
-        message: msg,
-        mode,
-        history: chatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text })),
-        ...(images[0]?.dataUrl ? { imageDataUrl: images[0].dataUrl } : {}),
-      });
+      }>(
+        '/api/ai/note-chat',
+        {
+          noteTitle: title.trim() || 'Private Note',
+          noteContent: content.trim(),
+          message: msg,
+          mode,
+          history: chatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text })),
+          ...(compactImg ? { imageDataUrl: compactImg } : {}),
+        },
+        { suppressGlobalVideo: true }
+      );
 
       const cleanDiagram = res.diagramSvg ? sanitizeDiagramSvg(res.diagramSvg) : '';
       setChatHistory((prev) => [
@@ -509,13 +569,17 @@ export const PrivateNotesPadDrawer: React.FC<{
         },
       ]);
     } catch (err: unknown) {
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: err instanceof Error ? err.message : 'Notes Chat AI failed right now.',
-        },
-      ]);
+      if (!streamedAssistantStarted) {
+        setChatHistory((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            text: err instanceof Error ? err.message : 'Notes Chat AI failed right now.',
+          },
+        ]);
+      } else {
+        notify(err instanceof Error ? err.message : 'Notes Chat stream interrupted.', 'error');
+      }
     } finally {
       setChatBusy(false);
     }
@@ -531,12 +595,16 @@ export const PrivateNotesPadDrawer: React.FC<{
     try {
       const res = await callServerAI<{
         schedule?: { summary: string; events: NoteScheduleBlock[] };
-      }>('/api/ai/note-schedule', {
-        noteTitle: title.trim() || 'Study Note Schedule',
-        noteContent: content.trim(),
-        prompt: schedulePrompt.trim() || undefined,
-        today: todayIso(),
-      });
+      }>(
+        '/api/ai/note-schedule',
+        {
+          noteTitle: title.trim() || 'Study Note Schedule',
+          noteContent: content.trim(),
+          prompt: schedulePrompt.trim() || undefined,
+          today: todayIso(),
+        },
+        { suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+      );
       if (res.schedule) {
         setScheduleSummary(res.schedule.summary || '');
         setScheduleEvents(Array.isArray(res.schedule.events) ? res.schedule.events : []);
@@ -769,6 +837,44 @@ export const PrivateNotesPadDrawer: React.FC<{
     }
   };
 
+  const handleSyncNoteToGoogleTask = async () => {
+    const taskTitle = (title.trim() || content.trim().split('\n')[0] || 'EduPulse Study Note').slice(
+      0,
+      140
+    );
+    if (!taskTitle) {
+      notify('Add a note title or text before creating a Google Task.', 'error');
+      return;
+    }
+    setExportingTask(true);
+    const taskInput = {
+      title: taskTitle,
+      notes: [
+        subjectTag.trim() ? `[${subjectTag.trim()}]` : '',
+        content.trim().slice(0, 1200),
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    };
+    try {
+      try {
+        await createGoogleTask(taskInput);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+          await connectWorkspaceScopes('tasks');
+          await createGoogleTask(taskInput);
+        } else {
+          throw err;
+        }
+      }
+      notify(`Added "${taskTitle.slice(0, 40)}" to Google Tasks.`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Could not sync note to Google Tasks.', 'error');
+    } finally {
+      setExportingTask(false);
+    }
+  };
+
   if (!open) return null;
 
   return (
@@ -838,7 +944,7 @@ export const PrivateNotesPadDrawer: React.FC<{
             })}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={exportingDrive}
@@ -859,7 +965,21 @@ export const PrivateNotesPadDrawer: React.FC<{
               <FileText className="h-3 w-3 text-emerald-600" />
               <span>{exportingDocs ? 'Exporting...' : 'Google Docs'}</span>
             </button>
+            <button
+              type="button"
+              disabled={exportingTask || (!title.trim() && !content.trim())}
+              onClick={() => void handleSyncNoteToGoogleTask()}
+              title="Sync note action item to Google Tasks (Google Keep requires Workspace Enterprise delegation)"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <CheckSquare className="h-3 w-3 text-indigo-600" />
+              <span>{exportingTask ? 'Syncing...' : 'Google Tasks'}</span>
+            </button>
           </div>
+        </div>
+
+        <div className="border-b border-slate-100 bg-slate-50/40 px-5 py-1.5 text-[10px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/30 dark:text-slate-400">
+          Workspace sync: export notes to Google Docs, Google Tasks, or Hope Drive (Google Keep API requires Workspace Enterprise domain-wide delegation).
         </div>
 
         {lastGoogleDocUrl && (
@@ -1171,6 +1291,12 @@ export const PrivateNotesPadDrawer: React.FC<{
                     </div>
                   ))
                 )}
+                {chatBusy && (
+                  <div className="mr-4 space-y-1.5 rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-2.5 text-[11px] text-indigo-800 dark:border-indigo-900/50 dark:bg-indigo-950/30 dark:text-indigo-200">
+                    <span>Scanning note &amp; streaming response...</span>
+                    <div className="scan-sweep-bar h-1.5 w-full bg-indigo-100 dark:bg-slate-800" />
+                  </div>
+                )}
               </div>
 
               <form
@@ -1403,8 +1529,19 @@ export const PrivateNotesPadDrawer: React.FC<{
             </div>
 
             {filteredNotes.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                No private notes yet. Write a quick note above — only your signed-in account can read or edit these entries.
+              <div className="flex flex-col items-center rounded-xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <CorporateMemphisCharacterScene
+                  pose="notes"
+                  domainBrand={{
+                    schoolName: user.schoolName,
+                    domain: user.orgDomain,
+                    isCustomDomain: Boolean(user.orgDomain && !isPersonalDomain(user.orgDomain)),
+                  }}
+                  className="mb-3 h-28 w-48"
+                />
+                <span>
+                  No private notes yet. Write a quick note above — only your signed-in account can read or edit these entries.
+                </span>
               </div>
             ) : (
               <div className="space-y-2">

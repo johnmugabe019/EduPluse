@@ -213,6 +213,70 @@
   transition-duration: 0.001ms !important;
 }
 
+/* Snappy GPU-composited inline scan sweep & live AI progress beam */
+@keyframes edupulse-scan-sweep {
+  0% {
+    transform: translate3d(-110%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+@keyframes edupulse-scan-beam-y {
+  0% {
+    transform: translate3d(0, -15%, 0);
+    opacity: 0.2;
+  }
+  50% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(0, 115%, 0);
+    opacity: 0.2;
+  }
+}
+
+.scan-sweep-track {
+  position: relative;
+  overflow: hidden;
+}
+
+.scan-sweep-bar {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9999px;
+}
+
+.scan-sweep-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent, #2563eb, #06b6d4, transparent);
+  will-change: transform;
+  animation: edupulse-scan-sweep 950ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.scan-beam-line {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent 5%, #38bdf8 50%, transparent 95%);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
+  will-change: transform, opacity;
+  animation: edupulse-scan-beam-y 1100ms ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-sweep-bar::after,
+  .scan-beam-line {
+    animation: none !important;
+  }
+}
+
 /* Subtle Adaptive School-Logo Accent Tinting on Buttons & Active States */
 [data-campus-tinted="true"] .campus-accent-btn,
 [data-campus-tinted="true"] button.bg-blue-600:not(.no-campus-tint) {

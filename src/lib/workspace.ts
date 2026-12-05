@@ -44,6 +44,50 @@ export const GOOGLE_WORKSPACE_SCOPE_CATALOG: WorkspaceScopeCatalogItem[] = [
     purpose: 'Read attached syllabus docs, export study guides, and build/grade Google Form quizzes.',
   },
   {
+    group: 'sheets',
+    tier: 'TIER_1_CORE',
+    title: 'Google Sheets Gradebook & Data Sync',
+    scopes: [
+      'https://www.googleapis.com/auth/spreadsheets',
+      'https://www.googleapis.com/auth/spreadsheets.readonly',
+      'https://www.googleapis.com/auth/drive.file',
+    ],
+    purpose: 'Read spreadsheet data into Hope Drive and export live gradebooks, rosters, and attendance sheets.',
+  },
+  {
+    group: 'slides',
+    tier: 'TIER_1_CORE',
+    title: 'Google Slides Lesson Decks',
+    scopes: [
+      'https://www.googleapis.com/auth/presentations',
+      'https://www.googleapis.com/auth/presentations.readonly',
+      'https://www.googleapis.com/auth/drive.file',
+    ],
+    purpose: 'Create classroom presentation decks and inspect lecture slides inside Hope Drive.',
+  },
+  {
+    group: 'meet',
+    tier: 'TIER_1_CORE',
+    title: 'Google Meet Live Classrooms',
+    scopes: [
+      'https://www.googleapis.com/auth/meetings.space.created',
+      'https://www.googleapis.com/auth/meetings.space.readonly',
+      'https://www.googleapis.com/auth/meetings.space.settings',
+    ],
+    purpose: 'Create instant Google Meet virtual seminar links for calendar sessions, classes, and notices.',
+  },
+  {
+    group: 'contacts',
+    tier: 'TIER_1_CORE',
+    title: 'Google Contacts & Campus Directory',
+    scopes: [
+      'https://www.googleapis.com/auth/contacts.readonly',
+      'https://www.googleapis.com/auth/directory.readonly',
+      'https://www.googleapis.com/auth/contacts',
+    ],
+    purpose: 'Look up verified school faculty and colleague emails when drafting Gmail notices or calendar invites.',
+  },
+  {
     group: 'tasks',
     tier: 'TIER_1_CORE',
     title: 'Google Tasks StudyFlow',
@@ -204,6 +248,35 @@ export interface GoogleFormResponseItem {
   totalScore?: number;
 }
 
+export interface GoogleSheetSummary {
+  spreadsheetId: string;
+  title: string;
+  url: string;
+  sheetTitles: string[];
+}
+
+export interface GoogleSlideDeckSummary {
+  presentationId: string;
+  title: string;
+  url: string;
+  slideCount: number;
+}
+
+export interface GoogleMeetSpaceInfo {
+  name: string;
+  meetingUri: string;
+  meetingCode: string;
+  accessType: string;
+}
+
+export interface GoogleContactItem {
+  resourceName: string;
+  displayName: string;
+  email: string;
+  phone?: string;
+  organization?: string;
+}
+
 function requireToken(...acceptedGroups: WorkspaceScopeGroup[]): string {
   const token = getWorkspaceAccessToken();
   if (!token) {
@@ -213,7 +286,20 @@ function requireToken(...acceptedGroups: WorkspaceScopeGroup[]): string {
     const connected = getConnectedWorkspaceGroups();
     const isTier1Satisfied =
       connected.includes('tier1') &&
-      acceptedGroups.some((g) => ['picker_drive', 'calendar', 'docs_forms', 'tasks', 'classroom', 'tier1'].includes(g));
+      acceptedGroups.some((g) =>
+        [
+          'picker_drive',
+          'calendar',
+          'docs_forms',
+          'sheets',
+          'slides',
+          'meet',
+          'contacts',
+          'tasks',
+          'classroom',
+          'tier1',
+        ].includes(g)
+      );
     const hasDirectMatch =
       connected.includes('all') ||
       isTier1Satisfied ||
@@ -335,7 +421,7 @@ export async function pushEventToGoogleCalendar(input: {
 // Google Picker & Drive File Upload (NO developer key used)
 // ---------------------------------------------------------------------------
 export function openGoogleDrivePicker(
-  mode: 'all' | 'docs' | 'forms' = 'all'
+  mode: 'all' | 'docs' | 'forms' | 'sheets' | 'slides' = 'all'
 ): Promise<PickedDriveFile | null> {
   const token = requireToken('picker_drive');
   return new Promise((resolve, reject) => {
@@ -391,6 +477,14 @@ export function openGoogleDrivePicker(
           const docsView = new googlePicker.DocsView(googlePicker.ViewId.DOCS);
           docsView.setMimeTypes('application/vnd.google-apps.document');
           builder.addView(docsView);
+        } else if (mode === 'sheets' && googlePicker.DocsView) {
+          const sheetsView = new googlePicker.DocsView(googlePicker.ViewId.DOCS);
+          sheetsView.setMimeTypes('application/vnd.google-apps.spreadsheet');
+          builder.addView(sheetsView);
+        } else if (mode === 'slides' && googlePicker.DocsView) {
+          const slidesView = new googlePicker.DocsView(googlePicker.ViewId.DOCS);
+          slidesView.setMimeTypes('application/vnd.google-apps.presentation');
+          builder.addView(slidesView);
         } else {
           builder.addView(googlePicker.ViewId.DOCS);
         }
@@ -1316,3 +1410,544 @@ export async function listGoogleFormResponses(
     totalScore: r.totalScore,
   }));
 }
+
+// ---------------------------------------------------------------------------
+// Google Sheets API v4
+// ---------------------------------------------------------------------------
+export async function createGoogleSpreadsheet(input: {
+  title: string;
+  sheetTitle?: string;
+  headers?: string[];
+  rows?: Array<Array<string | number>>;
+}): Promise<GoogleSheetSummary> {
+  const token = requireToken('sheets', 'tier1');
+  const tabName = (input.sheetTitle || 'EduPulse').trim().slice(0, 40) || 'EduPulse';
+  const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      properties: { title: input.title.trim().slice(0, 140) || 'EduPulse Sheet' },
+      sheets: [{ properties: { title: tabName } }],
+    }),
+  });
+  if (!createRes.ok) {
+    throw await parseGoogleError(createRes, 'Failed to create Google Spreadsheet');
+  }
+  const created = (await createRes.json()) as {
+    spreadsheetId: string;
+    spreadsheetUrl?: string;
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { title?: string } }>;
+  };
+
+  const valuesToWrite: Array<Array<string | number>> = [];
+  if (input.headers && input.headers.length > 0) {
+    valuesToWrite.push(input.headers);
+  }
+  if (input.rows && input.rows.length > 0) {
+    valuesToWrite.push(...input.rows);
+  }
+
+  if (valuesToWrite.length > 0) {
+    const range = encodeURIComponent(`${tabName}!A1`);
+    const updateRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(created.spreadsheetId)}/values/${range}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ values: valuesToWrite }),
+      }
+    );
+    if (!updateRes.ok) {
+      throw await parseGoogleError(updateRes, 'Failed to populate Google Spreadsheet rows');
+    }
+  }
+
+  return {
+    spreadsheetId: created.spreadsheetId,
+    title: created.properties?.title || input.title,
+    url: created.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${created.spreadsheetId}/edit`,
+    sheetTitles: (created.sheets || []).map((s) => s.properties?.title || tabName),
+  };
+}
+
+export async function readGoogleSpreadsheetValues(
+  spreadsheetId: string,
+  range = 'A1:Z50'
+): Promise<{ title: string; values: string[][] }> {
+  const token = requireToken('sheets', 'tier1');
+  const safeId = encodeURIComponent(spreadsheetId.trim());
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${safeId}?fields=properties.title,sheets.properties.title`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!metaRes.ok) {
+    throw await parseGoogleError(metaRes, 'Unable to load Google Spreadsheet metadata');
+  }
+  const meta = (await metaRes.json()) as {
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { title?: string } }>;
+  };
+  const firstTab = meta.sheets?.[0]?.properties?.title;
+  const fullRange = range.includes('!') ? range : firstTab ? `${firstTab}!${range}` : range;
+  const valRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${safeId}/values/${encodeURIComponent(fullRange)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!valRes.ok) {
+    throw await parseGoogleError(valRes, 'Unable to read Google Spreadsheet values');
+  }
+  const valData = (await valRes.json()) as { values?: string[][] };
+  return {
+    title: meta.properties?.title || 'Google Spreadsheet',
+    values: Array.isArray(valData.values) ? valData.values : [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Google Slides API v1
+// ---------------------------------------------------------------------------
+export async function createGooglePresentation(input: {
+  title: string;
+  slides?: Array<{ title: string; body: string }>;
+}): Promise<GoogleSlideDeckSummary> {
+  const token = requireToken('slides', 'tier1');
+  const createRes = await fetch('https://slides.googleapis.com/v1/presentations', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      title: input.title.trim().slice(0, 140) || 'EduPulse Lesson Deck',
+    }),
+  });
+  if (!createRes.ok) {
+    throw await parseGoogleError(createRes, 'Failed to create Google Slides deck');
+  }
+  const created = (await createRes.json()) as {
+    presentationId: string;
+    title?: string;
+    slides?: Array<{ objectId: string }>;
+  };
+
+  const slidesInput = (input.slides || []).slice(0, 12);
+  if (slidesInput.length > 0) {
+    const createRequests: Array<Record<string, unknown>> = slidesInput.map((_s, idx) => ({
+      createSlide: {
+        objectId: `edupulse_slide_${idx}_${Date.now()}`,
+        insertionIndex: idx + 1,
+        slideLayoutReference: { predefinedLayout: 'TITLE_AND_BODY' },
+      },
+    }));
+
+    const batchCreateRes = await fetch(
+      `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(created.presentationId)}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ requests: createRequests }),
+      }
+    );
+
+    if (batchCreateRes.ok) {
+      const presRes = await fetch(
+        `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(created.presentationId)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (presRes.ok) {
+        const presData = (await presRes.json()) as {
+          slides?: Array<{
+            objectId: string;
+            pageElements?: Array<{
+              objectId: string;
+              shape?: { placeholder?: { type?: string } };
+            }>;
+          }>;
+        };
+        const textRequests: Array<Record<string, unknown>> = [];
+        slidesInput.forEach((slideSpec, idx) => {
+          const slideObj = presData.slides?.[idx + 1];
+          if (!slideObj?.pageElements) return;
+          const titleEl = slideObj.pageElements.find(
+            (el) => el.shape?.placeholder?.type === 'TITLE' || el.shape?.placeholder?.type === 'CENTERED_TITLE'
+          );
+          const bodyEl = slideObj.pageElements.find(
+            (el) => el.shape?.placeholder?.type === 'BODY'
+          );
+          if (titleEl?.objectId && slideSpec.title.trim()) {
+            textRequests.push({
+              insertText: {
+                objectId: titleEl.objectId,
+                insertionIndex: 0,
+                text: slideSpec.title.trim(),
+              },
+            });
+          }
+          if (bodyEl?.objectId && slideSpec.body.trim()) {
+            textRequests.push({
+              insertText: {
+                objectId: bodyEl.objectId,
+                insertionIndex: 0,
+                text: slideSpec.body.trim(),
+              },
+            });
+          }
+        });
+        if (textRequests.length > 0) {
+          await fetch(
+            `https://slides.googleapis.com/v1/presentations/${encodeURIComponent(created.presentationId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ requests: textRequests }),
+            }
+          ).catch(() => {});
+        }
+      }
+    }
+  }
+
+  return {
+    presentationId: created.presentationId,
+    title: created.title || input.title,
+    url: `https://docs.google.com/presentation/d/${created.presentationId}/edit`,
+    slideCount: 1 + slidesInput.length,
+  };
+}
+
+export interface GoogleSlideExtracted {
+  title: string;
+  bodyLines: string[];
+  notes?: string;
+  backgroundColor?: string;
+  backgroundImageUrl?: string;
+  mediaItems?: Array<{ type: 'image' | 'video'; src: string; name: string }>;
+}
+
+interface GoogleSlidePageElementRaw {
+  title?: string;
+  description?: string;
+  shape?: {
+    placeholder?: { type?: string };
+    text?: {
+      textElements?: Array<{ textRun?: { content?: string } }>;
+    };
+  };
+  image?: {
+    contentUrl?: string;
+    sourceUrl?: string;
+  };
+  table?: {
+    tableRows?: Array<{
+      tableCells?: Array<{
+        text?: {
+          textElements?: Array<{ textRun?: { content?: string } }>;
+        };
+      }>;
+    }>;
+  };
+  elementGroup?: {
+    children?: GoogleSlidePageElementRaw[];
+  };
+}
+
+function rgbFloatToHex(rgb?: { red?: number; green?: number; blue?: number }): string | undefined {
+  if (!rgb) return undefined;
+  const toByte = (v?: number) =>
+    Math.max(0, Math.min(255, Math.round((typeof v === 'number' ? v : 0) * 255)))
+      .toString(16)
+      .padStart(2, '0');
+  return `#${toByte(rgb.red)}${toByte(rgb.green)}${toByte(rgb.blue)}`.toUpperCase();
+}
+
+export async function readGooglePresentation(
+  presentationId: string
+): Promise<{ title: string; slides: GoogleSlideExtracted[] }> {
+  const token = requireToken('slides', 'tier1');
+  const safeId = encodeURIComponent(presentationId.trim());
+  const res = await fetch(`https://slides.googleapis.com/v1/presentations/${safeId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw await parseGoogleError(res, 'Unable to read Google Slides presentation');
+  }
+  const data = (await res.json()) as {
+    title?: string;
+    slides?: Array<{
+      pageElements?: GoogleSlidePageElementRaw[];
+      pageProperties?: {
+        pageBackgroundFill?: {
+          stretchedPictureFill?: { contentUrl?: string };
+          solidFill?: { color?: { rgbColor?: { red?: number; green?: number; blue?: number } } };
+        };
+      };
+      slideProperties?: {
+        notesPage?: {
+          pageElements?: GoogleSlidePageElementRaw[];
+        };
+      };
+    }>;
+  };
+
+  const parsedSlides: GoogleSlideExtracted[] = (data.slides || []).map((slide, idx) => {
+    let titleText = `Slide ${idx + 1}`;
+    const bodyLines: string[] = [];
+    const mediaItems: Array<{ type: 'image' | 'video'; src: string; name: string }> = [];
+    const seenImages = new Set<string>();
+
+    const walkElements = (elements?: GoogleSlidePageElementRaw[]) => {
+      for (const el of elements || []) {
+        if (el.shape?.text?.textElements) {
+          const txt = el.shape.text.textElements
+            .map((te) => te.textRun?.content || '')
+            .join('')
+            .trim();
+          if (txt) {
+            const pType = el.shape.placeholder?.type;
+            if (pType === 'TITLE' || pType === 'CENTERED_TITLE') {
+              titleText = txt;
+            } else {
+              bodyLines.push(txt);
+            }
+          }
+        }
+        if (el.table?.tableRows) {
+          for (const row of el.table.tableRows) {
+            const rowText = (row.tableCells || [])
+              .map((cell) =>
+                (cell.text?.textElements || [])
+                  .map((te) => te.textRun?.content || '')
+                  .join('')
+                  .trim()
+              )
+              .filter(Boolean)
+              .join(' | ');
+            if (rowText) bodyLines.push(rowText);
+          }
+        }
+        const imgSrc = (el.image?.contentUrl || el.image?.sourceUrl || '').trim();
+        if (imgSrc && /^https?:\/\//i.test(imgSrc) && !seenImages.has(imgSrc)) {
+          seenImages.add(imgSrc);
+          mediaItems.push({
+            type: 'image',
+            src: imgSrc,
+            name: (el.title || el.description || `Slide ${idx + 1} Image ${mediaItems.length + 1}`).trim(),
+          });
+        }
+        if (el.elementGroup?.children?.length) {
+          walkElements(el.elementGroup.children);
+        }
+      }
+    };
+
+    walkElements(slide.pageElements);
+
+    const bgFill = slide.pageProperties?.pageBackgroundFill;
+    const backgroundImageUrl = bgFill?.stretchedPictureFill?.contentUrl;
+    const backgroundColor = rgbFloatToHex(bgFill?.solidFill?.color?.rgbColor);
+
+    const notesParts: string[] = [];
+    for (const ne of slide.slideProperties?.notesPage?.pageElements || []) {
+      const nTxt = (ne.shape?.text?.textElements || [])
+        .map((te) => te.textRun?.content || '')
+        .join('')
+        .trim();
+      if (nTxt && nTxt !== String(idx + 1)) notesParts.push(nTxt);
+    }
+
+    return {
+      title: titleText,
+      bodyLines,
+      ...(notesParts.length > 0 ? { notes: notesParts.join(' ') } : {}),
+      ...(backgroundColor ? { backgroundColor } : {}),
+      ...(backgroundImageUrl ? { backgroundImageUrl } : {}),
+      ...(mediaItems.length > 0 ? { mediaItems } : {}),
+    };
+  });
+
+  return {
+    title: data.title || 'Google Slides Presentation',
+    slides: parsedSlides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Google Meet REST API v2
+// ---------------------------------------------------------------------------
+export async function createGoogleMeetSpace(input?: {
+  accessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED';
+}): Promise<GoogleMeetSpaceInfo> {
+  const token = requireToken('meet', 'tier1');
+  const res = await fetch('https://meet.googleapis.com/v2/spaces', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(
+      input?.accessType
+        ? {
+            config: {
+              accessType: input.accessType,
+            },
+          }
+        : {}
+    ),
+  });
+  if (!res.ok) {
+    throw await parseGoogleError(res, 'Failed to create Google Meet room');
+  }
+  const data = (await res.json()) as {
+    name?: string;
+    meetingUri?: string;
+    meetingCode?: string;
+    config?: { accessType?: string };
+  };
+  return {
+    name: data.name || '',
+    meetingUri: data.meetingUri || '',
+    meetingCode: data.meetingCode || '',
+    accessType: data.config?.accessType || input?.accessType || 'TRUSTED',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Google Contacts / People API v1
+// ---------------------------------------------------------------------------
+function mapPersonItem(person: {
+  resourceName?: string;
+  names?: Array<{ displayName?: string }>;
+  emailAddresses?: Array<{ value?: string }>;
+  phoneNumbers?: Array<{ value?: string }>;
+  organizations?: Array<{ name?: string; title?: string }>;
+}): GoogleContactItem | null {
+  const email = (person.emailAddresses?.[0]?.value || '').trim();
+  const displayName = (person.names?.[0]?.displayName || email || '').trim();
+  if (!displayName && !email) return null;
+  const org = person.organizations?.[0];
+  return {
+    resourceName: person.resourceName || email || displayName,
+    displayName: displayName || email,
+    email,
+    phone: person.phoneNumbers?.[0]?.value || undefined,
+    organization: [org?.title, org?.name].filter(Boolean).join(' · ') || undefined,
+  };
+}
+
+export async function listGoogleContacts(pageSize = 25): Promise<GoogleContactItem[]> {
+  const token = requireToken('contacts', 'tier1');
+  const res = await fetch(
+    `https://people.googleapis.com/v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations&pageSize=${pageSize}&sortOrder=FIRST_NAME_ASCENDING`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (!res.ok) {
+    throw await parseGoogleError(res, 'Failed to load Google Contacts');
+  }
+  const data = (await res.json()) as {
+    connections?: Array<{
+      resourceName?: string;
+      names?: Array<{ displayName?: string }>;
+      emailAddresses?: Array<{ value?: string }>;
+      phoneNumbers?: Array<{ value?: string }>;
+      organizations?: Array<{ name?: string; title?: string }>;
+    }>;
+  };
+  return (data.connections || []).map(mapPersonItem).filter((c): c is GoogleContactItem => Boolean(c));
+}
+
+export async function searchGoogleContactsAndDirectory(query: string): Promise<GoogleContactItem[]> {
+  const token = requireToken('contacts', 'tier1');
+  const q = query.trim();
+  if (!q) {
+    return listGoogleContacts(20);
+  }
+  const results: GoogleContactItem[] = [];
+  const seen = new Set<string>();
+
+  const [personalRes, dirRes] = await Promise.all([
+    fetch(
+      `https://people.googleapis.com/v1/people:searchContacts?query=${encodeURIComponent(q)}&readMask=names,emailAddresses,phoneNumbers,organizations&pageSize=15`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    ).catch(() => null),
+    fetch(
+      `https://people.googleapis.com/v1/people:searchDirectoryPeople?query=${encodeURIComponent(q)}&readMask=names,emailAddresses,phoneNumbers,organizations&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=15`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    ).catch(() => null),
+  ]);
+
+  if (personalRes?.ok) {
+    const pJson = (await personalRes.json()) as { results?: Array<{ person?: Parameters<typeof mapPersonItem>[0] }> };
+    for (const item of pJson.results || []) {
+      if (!item.person) continue;
+      const mapped = mapPersonItem(item.person);
+      if (mapped && !seen.has(mapped.email || mapped.resourceName)) {
+        seen.add(mapped.email || mapped.resourceName);
+        results.push(mapped);
+      }
+    }
+  }
+  if (dirRes?.ok) {
+    const dJson = (await dirRes.json()) as { people?: Array<Parameters<typeof mapPersonItem>[0]> };
+    for (const p of dJson.people || []) {
+      const mapped = mapPersonItem(p);
+      if (mapped && !seen.has(mapped.email || mapped.resourceName)) {
+        seen.add(mapped.email || mapped.resourceName);
+        results.push(mapped);
+      }
+    }
+  }
+
+  return results;
+}
+
+export async function createGoogleContact(input: {
+  givenName: string;
+  familyName?: string;
+  email: string;
+  phone?: string;
+  organization?: string;
+}): Promise<GoogleContactItem> {
+  const token = requireToken('contacts');
+  const res = await fetch('https://people.googleapis.com/v1/people:createContact', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      names: [{ givenName: input.givenName.trim(), familyName: (input.familyName || '').trim() }],
+      emailAddresses: [{ value: input.email.trim(), type: 'work' }],
+      ...(input.phone?.trim() ? { phoneNumbers: [{ value: input.phone.trim(), type: 'work' }] } : {}),
+      ...(input.organization?.trim()
+        ? { organizations: [{ name: input.organization.trim() }] }
+        : {}),
+    }),
+  });
+  if (!res.ok) {
+    throw await parseGoogleError(res, 'Failed to create Google Contact');
+  }
+  const created = (await res.json()) as Parameters<typeof mapPersonItem>[0];
+  return (
+    mapPersonItem(created) || {
+      resourceName: input.email,
+      displayName: `${input.givenName} ${input.familyName || ''}`.trim(),
+      email: input.email,
+    }
+  );
+}
+

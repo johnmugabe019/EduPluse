@@ -42,6 +42,7 @@ import {
   UserProfile,
 } from '../../types/academic';
 import { ClassicProportionPieChart, ProportionPieSlice } from '../ClassicProportionPieChart';
+import { MemphisIllustration } from '../MemphisIllustration';
 
 type HubSection = 'overview' | 'notes' | 'grades' | 'attendance' | 'todos' | 'profile';
 
@@ -317,6 +318,11 @@ export const HomePortalView: React.FC<{
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <MemphisIllustration
+              scene="home_hub"
+              className="hidden h-16 w-28 shrink-0 lg:block"
+              imgClassName="h-full w-full object-cover"
+            />
             <button
               type="button"
               onClick={onOpenPrivatePad}

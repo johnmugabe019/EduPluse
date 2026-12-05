@@ -16,7 +16,8 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { callServerAI, connectWorkspaceScopes } from '../../lib/firebase';
+import { callServerAI, callServerAIStream, connectWorkspaceScopes } from '../../lib/firebase';
+import { optimizeScanImageDataUrl } from '../../lib/imageOptimizer';
 import {
   DocHeadingItem,
   dataUrlToArrayBuffer,
@@ -27,24 +28,30 @@ import {
   inspectZipArrayBuffer,
   loadPdfDocumentFromSource,
   parseDocxArrayBuffer,
+  parseHopeDriveSlideDeck,
   parsePptxArrayBuffer,
   parseWorkbookArrayBuffer,
   ParsedFormDefinition,
+  ParsedPptxMediaItem,
   ParsedPptxSlide,
   ParsedWorkbookSheet,
   ParsedZipEntry,
   renderMarkdownToSanitizedHtml,
   renderPlainTextToDocHtml,
   sanitizeRenderedHtmlRich,
+  serializeHopeDriveSlideDeck,
   tryParseFormDefinition,
 } from '../../lib/hopeDriveVault';
 import {
   readGoogleDocRichHtml,
   readGoogleDriveFileBuffer,
   readGoogleFormFull,
+  readGooglePresentation,
+  readGoogleSpreadsheetValues,
 } from '../../lib/workspace';
+import { isPersonalDomain } from '../../lib/policyEngine';
 import { DriveResource, UserProfile } from '../../types/academic';
-import { MemphisIllustration } from '../MemphisIllustration';
+import { FlatArtPreviewLoader, HopeDriveSmartFigure } from '../MemphisIllustration';
 import { FillableFormPreviewer } from './hopeDrivePreviewers/FillableFormPreviewer';
 import { HtmlSandboxPreviewer } from './hopeDrivePreviewers/HtmlSandboxPreviewer';
 import {
@@ -145,7 +152,7 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
 }) => {
   const [loading, setLoading] = useState(true);
   const [studioKind, setStudioKind] = useState<StudioKind>('welcome');
-  const [copilotOpen, setCopilotOpen] = useState(presentation === 'modal');
+  const [copilotOpen, setCopilotOpen] = useState(true);
 
   const [buffer, setBuffer] = useState<ArrayBuffer | null>(null);
   const [extractedText, setExtractedText] = useState(resource.summaryNotes || '');
@@ -180,6 +187,7 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
   const [googleViewMode, setGoogleViewMode] = useState<'native' | 'embed'>('native');
 
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [savingSlideMedia, setSavingSlideMedia] = useState(false);
 
   // Hope AI Copilot state
   const [copilotQuestion, setCopilotQuestion] = useState('');
@@ -407,8 +415,23 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
           }
         }
 
-        // 6. Slide Deck (PPTX / Slides)
+        // 6. Slide Deck (JSON Slide Deck / PPTX / Markdown Slides with preserved images)
         if (resource.fileType === 'SLIDE' || /\.(pptx|ppt|odp)$/i.test(lowerTitle)) {
+          const looksStructuredSlideJson =
+            bestText.trim().startsWith('{') && bestText.includes('edupulse-slide-deck');
+          if (looksStructuredSlideJson) {
+            const deckSlides = parseHopeDriveSlideDeck(bestText, resource.title);
+            if (deckSlides.length > 0) {
+              setSlides(deckSlides);
+              setExtractedText(
+                deckSlides
+                  .map((s) => `Slide ${s.slideNumber}: ${s.title}\n${s.bullets.join('\n')}`)
+                  .join('\n\n')
+              );
+              setStudioKind('slide');
+              return;
+            }
+          }
           if (buf && lowerTitle.endsWith('.pptx')) {
             try {
               const deck = await parsePptxArrayBuffer(buf);
@@ -419,16 +442,22 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
                 return;
               }
             } catch {
-              // Fall through
+              // Fall through to authored slide deck parser below
             }
           }
-          if (rawNotes.trim()) {
-            const md = renderMarkdownToSanitizedHtml(rawNotes);
-            setDocHtml(md.html);
-            setDocHeadings(md.headings);
-            setExtractedText(rawNotes);
-            setStudioKind('document');
-            return;
+          const fallbackText = bestText.trim() || rawNotes.trim();
+          if (fallbackText) {
+            const parsedSlides = parseHopeDriveSlideDeck(fallbackText, resource.title);
+            if (parsedSlides.length > 0) {
+              setSlides(parsedSlides);
+              setExtractedText(
+                parsedSlides
+                  .map((s) => `Slide ${s.slideNumber}: ${s.title}\n${s.bullets.join('\n')}`)
+                  .join('\n\n')
+              );
+              setStudioKind('slide');
+              return;
+            }
           }
         }
 
@@ -601,6 +630,83 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
         return;
       }
 
+      if (googleRef.kind === 'sheet' && googleRef.id) {
+        try {
+          let sheetData;
+          try {
+            sheetData = await readGoogleSpreadsheetValues(googleRef.id);
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('sheets');
+              sheetData = await readGoogleSpreadsheetValues(googleRef.id);
+            } else {
+              throw err;
+            }
+          }
+          const rows = sheetData.values || [];
+          const headers = rows[0] ? rows[0].map((c) => String(c ?? '')) : ['Column A'];
+          const dataRows = rows.slice(1).map((r) => headers.map((_, i) => String(r[i] ?? '')));
+          setSheets([{ sheetName: sheetData.title || 'Sheet1', headers, rows: dataRows }]);
+          setExtractedText(
+            rows
+              .slice(0, 40)
+              .map((r) => r.join(' | '))
+              .join('\n')
+              .slice(0, 12000) || resource.title
+          );
+          setStudioKind('workbook');
+          notify('Loaded live Google Sheet.', 'success');
+          return;
+        } catch {
+          // Fall back to Drive binary export below
+        }
+      }
+
+      if (googleRef.kind === 'slide' && googleRef.id) {
+        try {
+          let deckData;
+          try {
+            deckData = await readGooglePresentation(googleRef.id);
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('slides');
+              deckData = await readGooglePresentation(googleRef.id);
+            } else {
+              throw err;
+            }
+          }
+          const mappedSlides: ParsedPptxSlide[] = (deckData.slides || []).map((s, idx) => ({
+            slideNumber: idx + 1,
+            title: s.title || `Slide ${idx + 1}`,
+            bullets: s.bodyLines.flatMap((line) =>
+              line
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean)
+            ),
+            notes: s.notes || '',
+            backgroundColor: s.backgroundColor,
+            backgroundImageUrl: s.backgroundImageUrl,
+            mediaItems: s.mediaItems,
+          }));
+          if (mappedSlides.length > 0) {
+            setSlides(mappedSlides);
+            setActiveSlideIdx(0);
+            setExtractedText(
+              mappedSlides
+                .map((s) => `${s.title}\n${s.bullets.join('\n')}`)
+                .join('\n\n')
+                .slice(0, 12000)
+            );
+            setStudioKind('slide');
+            notify('Loaded live Google Slides deck.', 'success');
+            return;
+          }
+        } catch {
+          // Fall back to Drive PDF/PPTX export below
+        }
+      }
+
       if (googleRef.kind && googleRef.id) {
         const mimeHint =
           googleRef.kind === 'slide'
@@ -608,16 +714,17 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
             : googleRef.kind === 'sheet'
             ? 'application/vnd.google-apps.spreadsheet'
             : resource.mimeType || '';
+        let fileRes: { buffer: ArrayBuffer; mimeType: string };
         try {
-          await readGoogleDriveFileBuffer(googleRef.id, mimeHint);
+          fileRes = await readGoogleDriveFileBuffer(googleRef.id, mimeHint);
         } catch (err) {
           if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
             await connectWorkspaceScopes('picker_drive');
+            fileRes = await readGoogleDriveFileBuffer(googleRef.id, mimeHint);
           } else {
             throw err;
           }
         }
-        const fileRes = await readGoogleDriveFileBuffer(googleRef.id, mimeHint);
         setBuffer(fileRes.buffer);
         if (fileRes.mimeType.includes('pdf')) {
           const doc = await loadPdfDocumentFromSource({ buffer: fileRes.buffer });
@@ -627,6 +734,20 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
           const wb = parseWorkbookArrayBuffer(fileRes.buffer, `${resource.title}.xlsx`);
           setSheets(wb.sheets);
           setStudioKind('workbook');
+        } else if (fileRes.mimeType.includes('presentation') || googleRef.kind === 'slide') {
+          const deck = await parsePptxArrayBuffer(fileRes.buffer);
+          setSlides(deck.slides);
+          setExtractedText(deck.fullText || resource.title);
+          setStudioKind('slide');
+        } else if (fileRes.mimeType.includes('wordprocessingml')) {
+          const converted = await parseDocxArrayBuffer(fileRes.buffer);
+          const withHeadings = extractHtmlHeadings(converted.html);
+          setDocHtml(withHeadings.html);
+          setDocHeadings(withHeadings.headings);
+          setDocBackgroundColor(converted.backgroundColor);
+          setDocEmbeddedVideos(converted.embeddedVideos || []);
+          setExtractedText(converted.text || resource.title);
+          setStudioKind('document');
         } else {
           const text = new TextDecoder().decode(fileRes.buffer);
           setTextSrc(text);
@@ -651,6 +772,49 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
     }
   };
 
+  const captureVisualSnapshotForAI = async (): Promise<string | undefined> => {
+    try {
+      if (studioKind === 'image' && imageUrl) {
+        if (imageUrl.startsWith('data:image/')) {
+          return await optimizeScanImageDataUrl(imageUrl, { maxDim: 896, quality: 0.68 });
+        }
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.crossOrigin = 'anonymous';
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('Image snapshot load failed'));
+          el.src = imageUrl;
+        });
+        const maxDim = 896;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round((img.naturalWidth || 512) * scale));
+        canvas.height = Math.max(1, Math.round((img.naturalHeight || 512) * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return undefined;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg', 0.68);
+      }
+
+      if (studioKind === 'pdf' && pdfDoc && (!extractedText || extractedText.trim().length < 220)) {
+        const page = await pdfDoc.getPage(1);
+        const rawViewport = page.getViewport({ scale: 1 });
+        const scale = Math.min(1.35, 896 / Math.max(rawViewport.width, rawViewport.height));
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return undefined;
+        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        return canvas.toDataURL('image/jpeg', 0.68);
+      }
+    } catch {
+      // Cross-origin canvas taint or render failure; proceed with text-only context
+    }
+    return undefined;
+  };
+
   const handleAskCopilot = async (questionOverride?: string) => {
     const q = (questionOverride ?? copilotQuestion).trim();
     if (!q || copilotBusy) return;
@@ -658,37 +822,76 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
       notify('AI assistance is disabled by campus policy.', 'info');
       return;
     }
-    setCopilotMessages((prev) => [...prev, { role: 'user', text: q }]);
     if (!questionOverride) setCopilotQuestion('');
     setCopilotBusy(true);
+
+    let streamedBubbleCreated = false;
+    const insertOrAppendAssistant = (delta: string) => {
+      if (!delta) return;
+      if (!streamedBubbleCreated) {
+        streamedBubbleCreated = true;
+        setCopilotMessages((prev) => [...prev, { role: 'ai', text: delta }]);
+      } else {
+        setCopilotMessages((prev) => {
+          const copy = [...prev];
+          const lastIdx = copy.length - 1;
+          if (lastIdx >= 0 && copy[lastIdx].role === 'ai') {
+            copy[lastIdx] = { ...copy[lastIdx], text: copy[lastIdx].text + delta };
+          }
+          return copy;
+        });
+      }
+    };
+
+    setCopilotMessages((prev) => [...prev, { role: 'user', text: q }]);
+
     try {
-      const res = await callServerAI<{
-        reply?: {
-          summary?: string;
-          keyPoints?: string[];
-          answer?: string;
-          studyTip?: string;
-        };
-      }>(
-        '/api/ai/hope-drive',
+      const imageDataUrl = await captureVisualSnapshotForAI();
+      await callServerAIStream(
+        '/api/ai/hope-drive-stream',
         {
           action: 'summarize_qa',
           fileTitle: resource.title,
           fileType: resource.fileType,
           question: q,
           fileContent: (extractedText || resource.summaryNotes || resource.title).slice(0, 12000),
+          ...(imageDataUrl ? { imageDataUrl } : {}),
         },
-        { timeoutMs: 28_000 }
+        {
+          suppressGlobalVideo: true,
+          taskLabel: 'Scanning file with Hope AI...',
+          onDelta: insertOrAppendAssistant,
+        }
       );
-      const replyObj = res.reply || {};
-      const replyText = replyObj.answer || replyObj.summary || 'Analysis completed.';
-      setCopilotMessages((prev) => [
-        ...prev,
-        { role: 'ai', text: replyText, keyPoints: replyObj.keyPoints },
-      ]);
+      if (!streamedBubbleCreated) {
+        const res = await callServerAI<{
+          reply?: { summary?: string; keyPoints?: string[]; answer?: string };
+        }>(
+          '/api/ai/hope-drive',
+          {
+            action: 'summarize_qa',
+            fileTitle: resource.title,
+            fileType: resource.fileType,
+            question: q,
+            fileContent: (extractedText || resource.summaryNotes || resource.title).slice(0, 12000),
+            ...(imageDataUrl ? { imageDataUrl } : {}),
+          },
+          { timeoutMs: 18_000, suppressGlobalVideo: true, cacheTtlMs: 45_000 }
+        );
+        const replyObj = res.reply || {};
+        const replyText = replyObj.answer || replyObj.summary || 'Analysis completed.';
+        setCopilotMessages((prev) => [
+          ...prev,
+          { role: 'ai', text: replyText, keyPoints: replyObj.keyPoints },
+        ]);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Hope AI is unavailable right now.';
-      setCopilotMessages((prev) => [...prev, { role: 'ai', text: msg }]);
+      if (!streamedBubbleCreated) {
+        setCopilotMessages((prev) => [...prev, { role: 'ai', text: msg }]);
+      } else {
+        notify(msg, 'error');
+      }
     } finally {
       setCopilotBusy(false);
     }
@@ -721,6 +924,70 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
     canEditInCatalog &&
     (isStaff || resource.ownerId === user.uid) &&
     (studioKind === 'code' || studioKind === 'html');
+
+  const canEditSlides =
+    canEditInCatalog &&
+    isStaff &&
+    (user.role === 'ADMINISTRATOR' || resource.ownerId === user.uid) &&
+    studioKind === 'slide';
+
+  const persistSlidesDeck = async (nextSlides: ParsedPptxSlide[], successMsg: string) => {
+    setSlides(nextSlides);
+    setExtractedText(
+      nextSlides
+        .map((s) => `Slide ${s.slideNumber}: ${s.title}\n${s.bullets.join('\n')}`)
+        .join('\n\n')
+    );
+    if (!canEditSlides) return;
+    setSavingSlideMedia(true);
+    try {
+      await onSaveTextEdit(resource, serializeHopeDriveSlideDeck(nextSlides));
+      notify(successMsg, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to persist slide update.', 'error');
+    } finally {
+      setSavingSlideMedia(false);
+    }
+  };
+
+  const handleInsertSlideImage = async (slideIdx: number, media: ParsedPptxMediaItem) => {
+    const nextSlides = slides.map((s, idx) =>
+      idx === slideIdx
+        ? {
+            ...s,
+            mediaItems: [...(s.mediaItems || []), media],
+          }
+        : s
+    );
+    await persistSlidesDeck(nextSlides, `Saved image onto Slide #${slideIdx + 1}.`);
+  };
+
+  const handleRemoveSlideImage = async (slideIdx: number, mediaIdx: number) => {
+    const nextSlides = slides.map((s, idx) => {
+      if (idx !== slideIdx) return s;
+      const remaining = (s.mediaItems || []).filter((_, i) => i !== mediaIdx);
+      return {
+        ...s,
+        mediaItems: remaining.length > 0 ? remaining : undefined,
+      };
+    });
+    await persistSlidesDeck(nextSlides, `Updated media on Slide #${slideIdx + 1}.`);
+  };
+
+  const handleAddSlide = async () => {
+    const nextNumber = slides.length + 1;
+    const nextSlides: ParsedPptxSlide[] = [
+      ...slides,
+      {
+        slideNumber: nextNumber,
+        title: `Slide ${nextNumber}`,
+        bullets: ['Click "Insert Slide Image" above to attach diagrams or photos to this slide.'],
+        notes: '',
+      },
+    ];
+    setActiveSlideIdx(nextSlides.length - 1);
+    await persistSlidesDeck(nextSlides, `Added Slide #${nextNumber} to deck.`);
+  };
 
   const containerCls = isNativeFullscreen
     ? 'flex h-screen w-screen flex-col overflow-hidden bg-white dark:bg-slate-900'
@@ -878,9 +1145,10 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
       >
         <div className="min-w-0 flex-1 overflow-hidden">
           {loading ? (
-            <div className="flex h-full items-center justify-center bg-slate-50 dark:bg-slate-950 text-xs font-medium text-slate-500 dark:text-slate-400">
-              Loading built-in previewer for {resource.title}...
-            </div>
+            <FlatArtPreviewLoader
+              title={`Opening ${resource.title}...`}
+              subtitle="Preparing built-in reader and side-by-side Hope AI study assistant..."
+            />
           ) : googleViewMode === 'embed' && googleEmbedUrl ? (
             <OriginalAppEmbedPreviewer
               title={resource.title}
@@ -935,6 +1203,11 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
               slides={slides}
               activeSlideIdx={activeSlideIdx}
               onSelectSlide={setActiveSlideIdx}
+              canEditSlides={canEditSlides}
+              savingSlideMedia={savingSlideMedia}
+              onInsertSlideImage={handleInsertSlideImage}
+              onRemoveSlideImage={handleRemoveSlideImage}
+              onAddSlide={handleAddSlide}
             />
           ) : studioKind === 'archive' && zipEntries.length > 0 ? (
             <ArchivePreviewer
@@ -1003,20 +1276,50 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
             <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
               {copilotMessages.length === 0 ? (
                 <div className="space-y-3 text-center">
-                  <MemphisIllustration
-                    scene="study"
-                    className="mx-auto h-28 w-40 rounded-lg bg-white p-1 dark:bg-slate-800/80"
-                    imgClassName="h-full w-full object-contain rounded"
+                  <HopeDriveSmartFigure
+                    mode="copilot"
+                    studioKind={studioKind}
+                    domainBrand={{
+                      schoolName: user.schoolName,
+                      domain: user.orgDomain,
+                      isCustomDomain: Boolean(user.orgDomain && !isPersonalDomain(user.orgDomain)),
+                    }}
+                    className="mx-auto h-32 w-56"
                   />
                   <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                     Ask Hope AI to summarize key points, build revision flashcards, or explain formulas from this file.
                   </p>
                   <div className="flex flex-wrap justify-center gap-1.5">
-                    {[
-                      'Summarize key takeaways',
-                      'Create 3 practice questions',
-                      'Explain technical terms',
-                    ].map((prompt) => (
+                    {(studioKind === 'workbook'
+                      ? [
+                          'Summarize sheet trends & metrics',
+                          'Spot outliers or missing entries',
+                          'Explain calculations & formulas',
+                        ]
+                      : studioKind === 'slide'
+                      ? [
+                          'Summarize deck takeaways',
+                          'Draft presenter talking points',
+                          'Create 3 slide quiz questions',
+                        ]
+                      : studioKind === 'code' || studioKind === 'html'
+                      ? [
+                          'Explain logic step by step',
+                          'Find bugs or improvements',
+                          'Summarize structure & APIs',
+                        ]
+                      : studioKind === 'image'
+                      ? [
+                          'Describe visual diagram clearly',
+                          'Extract labeled concepts',
+                          'Create 3 visual quiz questions',
+                        ]
+                      : [
+                          'Summarize key takeaways',
+                          'Create 3 practice questions',
+                          'Explain technical terms',
+                        ]
+                    ).map((prompt) => (
                       <button
                         key={prompt}
                         type="button"
@@ -1054,8 +1357,11 @@ export const HopeDriveStudioViewer: React.FC<HopeDriveStudioViewerProps> = ({
                 ))
               )}
               {copilotBusy && (
-                <div className="mr-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-[11px] text-slate-500 dark:text-slate-400">
-                  Analyzing document with Hope AI...
+                <div className="mr-2 space-y-2 rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/30 p-3 text-[11px] text-slate-600 dark:text-slate-300">
+                  <div className="flex items-center justify-between font-medium">
+                    <span>Scanning &amp; streaming with Hope AI...</span>
+                  </div>
+                  <div className="scan-sweep-bar h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
                 </div>
               )}
             </div>

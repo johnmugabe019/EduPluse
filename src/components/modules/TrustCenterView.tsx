@@ -25,6 +25,7 @@ import {
   connectWorkspaceScopes,
   db,
   testMicrosoftSignInDiagnostic,
+  testServerAIDiagnostics,
 } from '../../lib/firebase';
 import {
   connectToSchoolWithPolicy,
@@ -99,6 +100,13 @@ export const TrustCenterView: React.FC<TrustCenterViewProps> = ({
     code: string;
     message: string;
     email?: string;
+  } | null>(null);
+  const [aiDiagBusy, setAiDiagBusy] = useState(false);
+  const [aiDiagResult, setAiDiagResult] = useState<{
+    ok: boolean;
+    model?: string;
+    latencyMs?: number;
+    error?: string;
   } | null>(null);
 
   const matchedSchool = permissions.matchedSchool;
@@ -291,6 +299,21 @@ export const TrustCenterView: React.FC<TrustCenterViewProps> = ({
     }
   };
 
+  const handleRunAiDiagnostics = async () => {
+    setAiDiagBusy(true);
+    try {
+      const res = await testServerAIDiagnostics();
+      setAiDiagResult({ ok: true, model: res.model, latencyMs: res.latencyMs });
+      notify(`Live Gemini AI (${res.model}) responded in ${res.latencyMs}ms.`, 'success');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Live AI diagnostics failed.';
+      setAiDiagResult({ ok: false, error: msg });
+      notify(msg, 'error');
+    } finally {
+      setAiDiagBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Trust Center Hero */}
@@ -363,6 +386,28 @@ export const TrustCenterView: React.FC<TrustCenterViewProps> = ({
                   : 'Disabled by Campus'}
               </span>
             </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={aiDiagBusy}
+              onClick={() => void handleRunAiDiagnostics()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{aiDiagBusy ? 'Testing Gemini AI...' : 'Test Live AI Engine'}</span>
+            </button>
+            {aiDiagResult && (
+              <span
+                className={`text-[11px] font-mono font-semibold ${
+                  aiDiagResult.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {aiDiagResult.ok
+                  ? `${aiDiagResult.model} · ${aiDiagResult.latencyMs}ms OK`
+                  : aiDiagResult.error}
+              </span>
+            )}
           </div>
         </div>
 

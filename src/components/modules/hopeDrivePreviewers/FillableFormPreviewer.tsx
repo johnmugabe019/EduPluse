@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   ClipboardCheck,
   ExternalLink,
@@ -34,6 +35,8 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
 }) => {
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
   const [saving, setSaving] = useState(false);
+  const [validationTriggered, setValidationTriggered] = useState(false);
+  const fieldRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [result, setResult] = useState<{
     submitted: boolean;
     score?: number;
@@ -48,9 +51,29 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
 
   const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
 
+  const { answeredCount, missingRequiredQuestions, progressPct } = useMemo(() => {
+    let answered = 0;
+    const missing: Array<{ id: string; index: number; title: string }> = [];
+    formDef.questions.forEach((q, idx) => {
+      const val = answers[q.id];
+      const hasValue = Array.isArray(val) ? val.length > 0 : Boolean(String(val || '').trim());
+      if (hasValue) answered += 1;
+      if (q.required && !hasValue) {
+        missing.push({ id: q.id, index: idx + 1, title: q.title });
+      }
+    });
+    const total = Math.max(1, formDef.questions.length);
+    return {
+      answeredCount: answered,
+      missingRequiredQuestions: missing,
+      progressPct: Math.round((answered / total) * 100),
+    };
+  }, [formDef.questions, answers]);
+
   useEffect(() => {
     setAnswers({});
     setResult(null);
+    setValidationTriggered(false);
     let cancelled = false;
     void listDriveFormSubmissionsForResource(resource.id, user).then((rows) => {
       if (cancelled) return;
@@ -80,17 +103,22 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
     setField(qId, next);
   };
 
+  const jumpToQuestion = (qId: string) => {
+    fieldRefs.current[qId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setValidationTriggered(true);
     let missingRequired = 0;
-    let answeredCount = 0;
+    let answeredTotal = 0;
     let score = 0;
     let maxScore = 0;
 
     for (const q of formDef.questions) {
       const val = answers[q.id];
       const hasValue = Array.isArray(val) ? val.length > 0 : Boolean(String(val || '').trim());
-      if (hasValue) answeredCount += 1;
+      if (hasValue) answeredTotal += 1;
       if (q.required && !hasValue) missingRequired += 1;
       if (q.correctAnswer) {
         const pts = q.points || 1;
@@ -103,6 +131,9 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
     }
 
     if (missingRequired > 0) {
+      if (missingRequiredQuestions[0]) {
+        jumpToQuestion(missingRequiredQuestions[0].id);
+      }
       notify(`Please complete ${missingRequired} required field(s) before submitting.`, 'error');
       return;
     }
@@ -127,7 +158,7 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
         resourceTitle: resource.title,
         formTitle: formDef.title,
         answers,
-        answeredCount,
+        answeredCount: answeredTotal,
         totalQuestions: formDef.questions.length,
         ...(maxScore > 0 ? { score, maxScore } : {}),
         formattedSummary: summaryLines,
@@ -136,7 +167,7 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
       setResult({
         submitted: true,
         ...(maxScore > 0 ? { score, maxScore } : {}),
-        answeredCount,
+        answeredCount: answeredTotal,
         totalQuestions: formDef.questions.length,
         savedDriveCopyId: saved.savedDriveCopyId,
         submissionId: saved.submissionId,
@@ -161,8 +192,8 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
             <ClipboardCheck className="h-3.5 w-3.5" />
             <span>Interactive Fillable Form</span>
           </span>
-          <span className="whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400">
-            {formDef.questions.length} field{formDef.questions.length === 1 ? '' : 's'}
+          <span className="whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            {answeredCount}/{formDef.questions.length} answered ({progressPct}%)
           </span>
         </div>
 
@@ -186,6 +217,7 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
             onClick={() => {
               setAnswers({});
               setResult(null);
+              setValidationTriggered(false);
             }}
             className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
           >
@@ -210,7 +242,7 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 sm:p-8">
           <div className="mx-auto max-w-[700px] space-y-4">
-            {/* Title Card */}
+            {/* Title & Live Completion Progress Card */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 border-t-4 border-t-blue-600 bg-white dark:bg-slate-900 p-6 shadow-xs">
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">{formDef.title}</h2>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">{formDef.description}</p>
@@ -221,6 +253,40 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
                 </span>
                 <span>Signed in as {user.displayName}</span>
               </div>
+
+              <div className="mt-4 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                  <span>Completion Progress</span>
+                  <span>
+                    {answeredCount} / {formDef.questions.length} ({progressPct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              </div>
+
+              {missingRequiredQuestions.length > 0 && (validationTriggered || answeredCount > 0) && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-300">
+                    <AlertCircle className="h-3.5 w-3.5" />
+                    Missing Required:
+                  </span>
+                  {missingRequiredQuestions.map((mq) => (
+                    <button
+                      key={mq.id}
+                      type="button"
+                      onClick={() => jumpToQuestion(mq.id)}
+                      className="rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                    >
+                      Jump to Q{mq.index}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {result?.submitted && (
@@ -243,10 +309,19 @@ export const FillableFormPreviewer: React.FC<FillableFormPreviewerProps> = ({
             {/* Question Fields */}
             {formDef.questions.map((q, idx) => {
               const val = answers[q.id];
+              const hasValue = Array.isArray(val) ? val.length > 0 : Boolean(String(val || '').trim());
+              const showMissingError = validationTriggered && Boolean(q.required) && !hasValue;
               return (
                 <div
                   key={q.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs"
+                  ref={(el) => {
+                    fieldRefs.current[q.id] = el;
+                  }}
+                  className={`rounded-xl border bg-white dark:bg-slate-900 p-5 shadow-xs transition ${
+                    showMissingError
+                      ? 'border-rose-400 dark:border-rose-600 ring-2 ring-rose-500/15'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
                 >
                   <div className="mb-3 flex items-start justify-between gap-2">
                     <p className="text-sm font-semibold leading-snug text-slate-900 dark:text-slate-100">

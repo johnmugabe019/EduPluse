@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { BrandLogo, resolveSchoolLogo } from '../../lib/branding';
+import { MemphisIllustration } from '../MemphisIllustration';
 import {
   createStudentTodo,
   createTimetableSlot,
@@ -214,6 +215,11 @@ export const TimetableView: React.FC<{
             schoolName={brand.schoolName}
             schoolCode={activeSchool?.code}
             className="h-12 w-12 rounded-xl border border-slate-200 bg-white p-1 object-contain"
+          />
+          <MemphisIllustration
+            scene="timetable"
+            className="hidden h-14 w-24 shrink-0 sm:block"
+            imgClassName="h-full w-full object-cover"
           />
           <div>
             <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
@@ -553,6 +559,11 @@ export const StudentTodoView: React.FC<{
           <div className={`flex h-11 w-11 items-center justify-center rounded-xl ${palette.softBg}`}>
             <ListTodo className={`h-5 w-5 ${palette.primaryText}`} />
           </div>
+          <MemphisIllustration
+            scene="todos"
+            className="hidden h-14 w-24 shrink-0 sm:block"
+            imgClassName="h-full w-full object-cover"
+          />
           <div>
             <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
               My Student To-Do List

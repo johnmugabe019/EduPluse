@@ -917,9 +917,9 @@ export const StudyFlowAndWordLab: React.FC<
         </div>
         <div className="flex items-center gap-3">
           <MemphisIllustration
-            scene="wellbeing"
-            className="hidden h-20 w-28 shrink-0 sm:block"
-            imgClassName="h-full w-full object-contain bg-white p-1"
+            scene="arcade"
+            className="hidden h-20 w-32 shrink-0 sm:block"
+            imgClassName="h-full w-full object-cover bg-white"
           />
         </div>
       </div>
@@ -1142,7 +1142,7 @@ export const StudyFlowAndWordLab: React.FC<
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
             <div className="flex items-center gap-3">
               <MemphisIllustration
-                scene="arcade"
+                scene="arcade_legacy"
                 className="hidden h-14 w-20 shrink-0 sm:block"
                 imgClassName="h-full w-full object-contain bg-white p-1"
               />

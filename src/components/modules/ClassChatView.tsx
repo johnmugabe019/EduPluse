@@ -301,9 +301,9 @@ export const ClassChatView: React.FC<
             </p>
           </div>
           <MemphisIllustration
-            scene="comms"
-            className="hidden h-14 w-20 shrink-0 sm:block"
-            imgClassName="h-full w-full object-contain bg-white p-1"
+            scene="class_chat"
+            className="hidden h-14 w-24 shrink-0 sm:block"
+            imgClassName="h-full w-full object-cover bg-white"
           />
         </div>
 
@@ -311,7 +311,7 @@ export const ClassChatView: React.FC<
           {channelMessages.length === 0 ? (
             <div className="py-6">
               <IllustratedEmptyState
-                scene="comms"
+                scene="class_chat"
                 title={`No messages in ${activeChannel.name} yet`}
                 description="Start a class discussion, paste a screenshot, or attach a file from your device, Google Drive, or Hope Drive below."
               />

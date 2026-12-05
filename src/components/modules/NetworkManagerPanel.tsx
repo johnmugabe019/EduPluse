@@ -854,7 +854,7 @@ export const NetworkManagerPanel: React.FC<NetworkManagerPanelProps> = ({
           <MemphisIllustration
             scene="drive_network"
             className="hidden h-16 w-24 shrink-0 sm:block"
-            imgClassName="h-full w-full rounded-lg bg-white object-contain p-1 dark:bg-slate-800"
+            imgClassName="h-full w-full rounded-lg object-cover"
           />
           <div className="min-w-0">
             <div className="flex items-center gap-2">

@@ -16,6 +16,7 @@ import {
   Sparkles,
   StickyNote,
   Trash2,
+  Video,
   Volume2,
 } from 'lucide-react';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
@@ -31,7 +32,9 @@ import { getRwandaPublicHolidays, toIsoDate, todayIso } from '../../lib/holidays
 import { formatReminderCountdown } from '../../lib/pastPapersCatalog';
 import { BELL_RINGTONE_CATALOG, playBellOnce } from '../../lib/bellAudio';
 import {
+  createGoogleMeetSpace,
   GoogleCalendarEventItem,
+  GoogleMeetSpaceInfo,
   listGoogleCalendarEvents,
   pushEventToGoogleCalendar,
 } from '../../lib/workspace';
@@ -140,10 +143,12 @@ export const CalendarView: React.FC<
     return () => window.clearInterval(timer);
   }, []);
 
-  // Google Calendar sync state
+  // Google Calendar & Meet sync state
   const [gEvents, setGEvents] = useState<GoogleCalendarEventItem[]>([]);
   const [gLoading, setGLoading] = useState(false);
   const [gError, setGError] = useState<string | null>(null);
+  const [meetRoom, setMeetRoom] = useState<GoogleMeetSpaceInfo | null>(null);
+  const [creatingMeet, setCreatingMeet] = useState(false);
 
   // Real-time Notification Reminder Composer state
   const [remTitle, setRemTitle] = useState('');
@@ -619,6 +624,41 @@ export const CalendarView: React.FC<
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to connect Google Calendar.', 'error');
     }
+  };
+
+  const handleCreateMeetSpace = () => {
+    askConfirm({
+      title: 'Create Instant Google Meet Room',
+      description: 'Provision a live Google Meet space using your connected Google Workspace account?',
+      confirmLabel: 'Create Google Meet',
+      onConfirm: async () => {
+        setCreatingMeet(true);
+        try {
+          let space: GoogleMeetSpaceInfo;
+          try {
+            space = await createGoogleMeetSpace({ accessType: 'TRUSTED' });
+          } catch (err) {
+            if (err instanceof Error && err.message === 'WORKSPACE_AUTH_REQUIRED') {
+              await connectWorkspaceScopes('meet');
+              space = await createGoogleMeetSpace({ accessType: 'TRUSTED' });
+            } else {
+              throw err;
+            }
+          }
+          setMeetRoom(space);
+          notify(
+            space.meetingCode
+              ? `Google Meet room ready (${space.meetingCode}).`
+              : 'Google Meet room ready.',
+            'success'
+          );
+        } catch (err: unknown) {
+          notify(err instanceof Error ? err.message : 'Unable to create Google Meet room.', 'error');
+        } finally {
+          setCreatingMeet(false);
+        }
+      },
+    });
   };
 
   const handlePushToGoogleCalendar = (ev: SchoolEvent) => {
@@ -1492,18 +1532,83 @@ export const CalendarView: React.FC<
 
           {/* Google Calendar Live Feed */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                Google Calendar Agenda
+                Google Calendar &amp; Meet
               </h3>
-              <button
-                type="button"
-                onClick={handleLoadGoogleCalendar}
-                className="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400"
-              >
-                Refresh
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={creatingMeet}
+                  onClick={handleCreateMeetSpace}
+                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
+                >
+                  <Video className="h-3 w-3" />
+                  <span>{creatingMeet ? 'Creating...' : 'Create Meet Room'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadGoogleCalendar}
+                  className="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  Refresh
+                </button>
+              </div>
             </div>
+
+            {meetRoom && meetRoom.meetingUri && (
+              <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/30">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                    Google Meet Room {meetRoom.meetingCode ? `(${meetRoom.meetingCode})` : 'Ready'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(meetRoom.meetingUri).then(
+                          () => notify('Copied Meet link to clipboard.', 'success'),
+                          () => notify('Clipboard unavailable.', 'info')
+                        );
+                      }}
+                      className="rounded-md border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-200"
+                    >
+                      Copy Link
+                    </button>
+                    {isStaff && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEvLocation(meetRoom.meetingUri);
+                          setEvDesc((prev) =>
+                            prev.includes(meetRoom.meetingUri)
+                              ? prev
+                              : `${prev ? `${prev}\n` : ''}Google Meet: ${meetRoom.meetingUri}`
+                          );
+                          setEvDate(selectedDate);
+                          setShowEventModal(true);
+                        }}
+                        className="rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                      >
+                        Attach to Event
+                      </button>
+                    )}
+                    <a
+                      href={meetRoom.meetingUri}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-bold text-emerald-700 underline dark:text-emerald-300"
+                    >
+                      <span>Join</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+                <div className="mt-1 truncate font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
+                  {meetRoom.meetingUri}
+                </div>
+              </div>
+            )}
 
             {gError && (
               <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300">

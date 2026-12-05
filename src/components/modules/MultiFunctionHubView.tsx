@@ -22,7 +22,13 @@ import {
   getConnectedWorkspaceGroups,
   getWorkspaceAccessToken,
 } from '../../lib/firebase';
-import { createRecord, logAuditEvent, logWorkflowRun, updateRecord } from '../../lib/firestoreService';
+import {
+  createRecord,
+  logAuditEvent,
+  logWorkflowRun,
+  toggleSecureAttendanceSessionStatus,
+  updateRecord,
+} from '../../lib/firestoreService';
 import { todayIso } from '../../lib/holidays';
 import { evaluateAccessPolicy } from '../../lib/policyEngine';
 import { ModuleContextProps } from '../../lib/roleTheme';
@@ -713,9 +719,7 @@ export const MultiFunctionHubView: React.FC<
           });
 
           if (activeAttendanceSession.status === 'OPEN') {
-            await updateRecord('attendanceSessions', activeAttendanceSession.id, {
-              status: 'CLOSED',
-            });
+            await toggleSecureAttendanceSessionStatus(user, activeAttendanceSession, 'CLOSED');
             steps.push({
               label: 'QR Session Closed',
               status: 'COMPLETED',
@@ -890,9 +894,9 @@ export const MultiFunctionHubView: React.FC<
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             <MemphisIllustration
-              scene="governance"
+              scene="actions"
               className="hidden h-20 w-28 shrink-0 sm:block"
-              imgClassName="h-full w-full object-contain bg-white p-1"
+              imgClassName="h-full w-full object-cover bg-white"
             />
             <div>
               <div className="flex items-center gap-2">
@@ -1483,7 +1487,7 @@ export const MultiFunctionHubView: React.FC<
               </span>
             </div>
             <p className="text-slate-500 dark:text-slate-400">
-              Sign-in requests basic identity only (`openid`, `email`, `profile`). Connect Tier 1 Core scopes without restricted Gmail/Chat permissions, or optionally grant Tier 2 for staff notices and Spaces.
+              Sign-in requests basic identity only (`openid`, `email`, `profile`). Connect Tier 1 Core scopes without restricted Gmail/Chat permissions, or optionally grant Tier 2 for staff notices and Spaces. Private Notes sync natively to Google Docs, Tasks, and Drive (Google Keep API requires Workspace Enterprise domain-wide delegation).
             </p>
 
             <div className="flex flex-wrap gap-2">
@@ -1495,7 +1499,7 @@ export const MultiFunctionHubView: React.FC<
               >
                 {busyKey === 'connect_tier1'
                   ? 'Connecting Tier 1...'
-                  : 'Connect Tier 1 Core (Drive · Docs · Forms · Calendar · Classroom)'}
+                  : 'Connect Tier 1 Core (Drive · Docs · Sheets · Slides · Meet · Contacts · Forms · Calendar · Tasks · Classroom)'}
               </button>
               <button
                 type="button"

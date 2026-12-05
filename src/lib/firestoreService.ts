@@ -1,15 +1,21 @@
 import {
   addDoc,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
+  DocumentReference,
+  DocumentSnapshot,
+  enableNetwork,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   query,
   QueryConstraint,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -21,7 +27,9 @@ import {
   handleFirestoreError,
   isAllowedSchoolEmail,
   isAuthorizedTestEmail,
+  isFirestoreOfflineError,
   OperationType,
+  refreshServerAuthContext,
 } from './firebase';
 import {
   generateRandomJoinCode,
@@ -35,6 +43,13 @@ import {
   AIPrivilegeRule,
   ArcadeDifficulty,
   ArcadeGameKey,
+  Assessment,
+  Assignment,
+  AttendanceCodeTicket,
+  AttendanceRecord,
+  AttendanceSession,
+  ClassJoinInvite,
+  ClassLeaderboardEntry,
   DetectedDomainInstitution,
   DriveFileType,
   DriveFolder,
@@ -47,17 +62,24 @@ import {
   DriveNetworkSubscription,
   DriveResource,
   DriveSavedCopy,
+  Enrollment,
   GlobalSchoolResult,
+  Gradebook,
+  GradebookWorkCategory,
+  GradebookWorkColumn,
+  GradeRecord,
   GraderPromotion,
   PrivateCampusJoinRequest,
   PrivateNoteCategory,
   School,
+  SchoolClass,
   SchoolConnectionRequest,
   SchoolJoinCodeRecord,
   SchoolVerificationMethod,
   SchoolVisibilityMode,
   StudentTodo,
   Subject,
+  Submission,
   SystemGovernanceSettings,
   TranscriptRecord,
   TimetableSlot,
@@ -192,6 +214,33 @@ export async function logWorkflowRun(input: {
 
 const ADMIN_PREFIX_RE = /^(admin|administrator|principal|head|dean|director|registrar|john\.mugabe)([._-]|$)/i;
 
+async function getDocWithOfflineRetry(
+  ref: DocumentReference,
+  maxAttempts = 3
+): Promise<DocumentSnapshot> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      if (attempt > 0) {
+        await enableNetwork(db).catch(() => {});
+        return await getDocFromServer(ref);
+      }
+      return await getDoc(ref);
+    } catch (error: unknown) {
+      lastError = error;
+      if (!isFirestoreOfflineError(error) || attempt === maxAttempts - 1) {
+        throw error;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw error;
+      }
+      await enableNetwork(db).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 550 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 export async function ensureSchoolUserProfile(authUser: User): Promise<UserProfile> {
   const uid = authUser.uid;
   const email = (authUser.email || '').toLowerCase();
@@ -199,6 +248,7 @@ export async function ensureSchoolUserProfile(authUser: User): Promise<UserProfi
     throw new Error(`Invalid verified school email: ${email}`);
   }
 
+  await enableNetwork(db).catch(() => {});
   const detected = await extractVerifiedTokenIdentity(authUser);
 
   let availableSchools: School[] = [];
@@ -342,7 +392,7 @@ export async function ensureSchoolUserProfile(authUser: User): Promise<UserProfi
 
   const userRef = doc(db, 'users', uid);
   try {
-    const existingSnap = await getDoc(userRef);
+    const existingSnap = await getDocWithOfflineRetry(userRef);
     if (existingSnap.exists()) {
       const existingData = existingSnap.data() as UserProfile;
       const expectedSchoolVerified =
@@ -688,9 +738,14 @@ export async function seedInitialCampusData(adminUser: UserProfile): Promise<voi
       { id: 'cls_s2_bio', name: 'S2 Biology Lab', gradeLevel: 'S2', schoolId: 'sch_rwanda_science', schoolName: 'Rwanda Science & Arts High', subjectId: 'subj_bio', subjectName: 'Biology & Life Sciences', room: 'Science Lab 1', schedule: 'Tue / Thu · 10:15 AM' },
       { id: 'cls_s3_cs', name: 'S3 Robotics & Coding', gradeLevel: 'S3', schoolId: 'sch_east_africa', schoolName: 'East Africa Scholars College', subjectId: 'subj_cs', subjectName: 'Computer Science & Robotics', room: 'Computer Lab 2', schedule: 'Wed / Fri · 02:00 PM' },
     ];
+    const seedDomain = (adminUser.orgDomain || adminUser.email.split('@')[1] || 'edupulse.edu').trim().toLowerCase();
     for (const c of classes) {
       batch.set(doc(db, 'classes', c.id), {
         ...c,
+        orgDomain: seedDomain,
+        allowedDomains: [seedDomain],
+        visibilityScope: 'DOMAIN_AND_JOIN_CODE',
+        invitedStudentIds: [],
         teacherId: adminUser.uid,
         teacherName: adminUser.displayName,
         status: 'ACTIVE',
@@ -1166,7 +1221,9 @@ export async function connectToSchoolWithPolicy(
     policyAcknowledgedVersion: school.policyVersion || '2026.1',
     policyAcknowledgedAt: nowIso,
     policyStatusReason: `${verificationSource === 'PRIVATE_JOIN_CODE' ? 'Private Join Code' : 'Verified Policy'} · Connected to ${school.name}`,
+    schoolAccountVerified: true,
   });
+  void refreshServerAuthContext();
   await logAuditEvent({
     actorId: user.uid,
     actorName: user.displayName,
@@ -3178,6 +3235,7 @@ export async function verifyAndLinkHomeToSchoolAccount(
     schoolId: school.id,
     schoolName: school.name,
   });
+  void refreshServerAuthContext();
 
   return {
     schoolId: school.id,
@@ -3602,6 +3660,911 @@ export async function publishLockedTranscript(
 
   return { id: docId, digest: verificationDigest };
 }
+
+export interface ComputedLeaderboardRow {
+  classId: string;
+  className: string;
+  schoolId: string;
+  studentId: string;
+  studentName: string;
+  gradeAveragePct: number;
+  gradedCount: number;
+  pendingMarksCount: number;
+  assignmentCompletionPct: number;
+  completedAssignmentsCount: number;
+  totalAssignmentsCount: number;
+  compositeScore: number;
+  classRank: number;
+}
+
+const VALID_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function computeClassPerformanceRows(input: {
+  schoolClass: SchoolClass;
+  enrollments: Enrollment[];
+  assignments: Assignment[];
+  assessments: Assessment[];
+  submissions: Submission[];
+  grades: GradeRecord[];
+  allUsers?: UserProfile[];
+}): ComputedLeaderboardRow[] {
+  const { schoolClass, enrollments, assignments, assessments, submissions, grades, allUsers = [] } = input;
+  const classId = schoolClass.id;
+  if (!classId || !VALID_DOC_ID_RE.test(classId)) return [];
+
+  const studentNames = new Map<string, string>();
+  enrollments
+    .filter((e) => e.classId === classId && e.status === 'ACTIVE' && VALID_DOC_ID_RE.test(e.studentId))
+    .forEach((e) => {
+      studentNames.set(e.studentId, e.studentName || 'Student');
+    });
+
+  // Also include students with recorded class grades or submissions if enrollment doc isn't present yet
+  grades
+    .filter((g) => g.classId === classId && VALID_DOC_ID_RE.test(g.studentId))
+    .forEach((g) => {
+      if (!studentNames.has(g.studentId)) {
+        const matched = allUsers.find((u) => u.uid === g.studentId);
+        studentNames.set(g.studentId, matched?.displayName || g.studentName || 'Student');
+      }
+    });
+  submissions
+    .filter((s) => s.classId === classId && VALID_DOC_ID_RE.test(s.studentId))
+    .forEach((s) => {
+      if (!studentNames.has(s.studentId)) {
+        const matched = allUsers.find((u) => u.uid === s.studentId);
+        studentNames.set(s.studentId, matched?.displayName || s.studentName || 'Student');
+      }
+    });
+
+  if (studentNames.size === 0) return [];
+
+  const classAssignments = assignments.filter((a) => a.classId === classId && a.published !== false);
+  const classAssessments = assessments.filter((a) => a.classId === classId && a.published !== false);
+
+  const assignmentMaxMap = new Map<string, number>();
+  assignments
+    .filter((a) => a.classId === classId)
+    .forEach((a) => assignmentMaxMap.set(a.id, Math.max(1, Number(a.maxScore) || 100)));
+
+  const rawRows: ComputedLeaderboardRow[] = [];
+
+  studentNames.forEach((name, studentId) => {
+    const studentGrades = grades.filter((g) => g.classId === classId && g.studentId === studentId);
+    const studentSubs = submissions.filter((s) => s.classId === classId && s.studentId === studentId);
+
+    const recordedAssignmentGradeIds = new Set(
+      studentGrades
+        .filter((g) => g.sourceType === 'ASSIGNMENT')
+        .map((g) => g.assessmentId)
+    );
+    const recordedAssessmentGradeIds = new Set(studentGrades.map((g) => g.assessmentId));
+
+    const scorePcts: number[] = [];
+    studentGrades.forEach((g) => {
+      const max = Math.max(1, Number(g.maxScore) || 100);
+      const pct = Math.max(0, Math.min(100, (Number(g.score) / max) * 100));
+      scorePcts.push(pct);
+    });
+
+    const gradedSubAssignmentIds = new Set<string>();
+    studentSubs.forEach((sub) => {
+      if (sub.status === 'GRADED' && typeof sub.score === 'number') {
+        gradedSubAssignmentIds.add(sub.assignmentId);
+        if (!recordedAssignmentGradeIds.has(sub.assignmentId)) {
+          const max = assignmentMaxMap.get(sub.assignmentId) || 100;
+          const pct = Math.max(0, Math.min(100, (Number(sub.score) / max) * 100));
+          scorePcts.push(pct);
+        }
+      }
+    });
+
+    const gradedCount = scorePcts.length;
+    const gradeAveragePct =
+      gradedCount > 0
+        ? Math.round((scorePcts.reduce((sum, p) => sum + p, 0) / gradedCount) * 10) / 10
+        : 0;
+
+    const totalAssignmentsCount = classAssignments.length;
+    const submittedAsgIds = new Set(studentSubs.map((s) => s.assignmentId));
+    const completedAssignmentsCount = classAssignments.filter((a) => submittedAsgIds.has(a.id)).length;
+    const assignmentCompletionPct =
+      totalAssignmentsCount > 0
+        ? Math.round((completedAssignmentsCount / totalAssignmentsCount) * 100 * 10) / 10
+        : 0;
+
+    const pendingAssignments = classAssignments.filter(
+      (a) => !gradedSubAssignmentIds.has(a.id) && !recordedAssignmentGradeIds.has(a.id)
+    ).length;
+    const pendingAssessments = classAssessments.filter(
+      (a) => !recordedAssessmentGradeIds.has(a.id)
+    ).length;
+    const pendingMarksCount = pendingAssignments + pendingAssessments;
+
+    let compositeScore = 0;
+    if (gradedCount > 0 && totalAssignmentsCount > 0) {
+      compositeScore = Math.round((gradeAveragePct * 0.7 + assignmentCompletionPct * 0.3) * 10) / 10;
+    } else if (gradedCount > 0) {
+      compositeScore = gradeAveragePct;
+    } else if (totalAssignmentsCount > 0) {
+      compositeScore = assignmentCompletionPct;
+    }
+
+    rawRows.push({
+      classId,
+      className: (schoolClass.name || 'Class').slice(0, 120),
+      schoolId: (schoolClass.schoolId || '').slice(0, 128),
+      studentId,
+      studentName: (name || 'Student').slice(0, 120),
+      gradeAveragePct,
+      gradedCount,
+      pendingMarksCount,
+      assignmentCompletionPct,
+      completedAssignmentsCount,
+      totalAssignmentsCount,
+      compositeScore: Math.max(0, Math.min(100, compositeScore)),
+      classRank: 1,
+    });
+  });
+
+  rawRows.sort((a, b) => {
+    if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
+    if (b.gradeAveragePct !== a.gradeAveragePct) return b.gradeAveragePct - a.gradeAveragePct;
+    if (b.assignmentCompletionPct !== a.assignmentCompletionPct) {
+      return b.assignmentCompletionPct - a.assignmentCompletionPct;
+    }
+    if (b.gradedCount !== a.gradedCount) return b.gradedCount - a.gradedCount;
+    return a.studentName.localeCompare(b.studentName);
+  });
+
+  rawRows.forEach((row, idx) => {
+    if (
+      idx > 0 &&
+      rawRows[idx - 1].compositeScore === row.compositeScore &&
+      rawRows[idx - 1].gradeAveragePct === row.gradeAveragePct &&
+      rawRows[idx - 1].assignmentCompletionPct === row.assignmentCompletionPct
+    ) {
+      row.classRank = rawRows[idx - 1].classRank;
+    } else {
+      row.classRank = idx + 1;
+    }
+  });
+
+  return rawRows;
+}
+
+export async function syncClassLeaderboardSnapshot(
+  staffUser: UserProfile,
+  input: {
+    schoolClass: SchoolClass;
+    enrollments: Enrollment[];
+    assignments: Assignment[];
+    assessments: Assessment[];
+    submissions: Submission[];
+    grades: GradeRecord[];
+    allUsers?: UserProfile[];
+  }
+): Promise<ClassLeaderboardEntry[]> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    return [];
+  }
+
+  const rows = computeClassPerformanceRows(input);
+  if (rows.length === 0) return [];
+
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, 'classLeaderboardEntries'), where('classId', '==', input.schoolClass.id))
+    ).catch(() => null);
+
+    const existingCreatedMap = new Map<string, unknown>();
+    if (existingSnap) {
+      existingSnap.docs.forEach((d) => {
+        existingCreatedMap.set(d.id, (d.data() as { createdAt?: unknown }).createdAt || null);
+      });
+    }
+
+    const batch = writeBatch(db);
+    const saved: ClassLeaderboardEntry[] = [];
+
+    for (const row of rows.slice(0, 250)) {
+      const entryId = `${row.classId}_${row.studentId}`;
+      if (!VALID_DOC_ID_RE.test(entryId)) continue;
+      const ref = doc(db, 'classLeaderboardEntries', entryId);
+      const existingCreated = existingCreatedMap.get(entryId);
+      const payload: Record<string, unknown> = {
+        classId: row.classId,
+        className: row.className,
+        ...(row.schoolId ? { schoolId: row.schoolId } : {}),
+        ...(input.schoolClass.orgDomain ? { orgDomain: input.schoolClass.orgDomain } : {}),
+        ...(Array.isArray(input.schoolClass.allowedDomains) && input.schoolClass.allowedDomains.length > 0
+          ? { allowedDomains: input.schoolClass.allowedDomains }
+          : {}),
+        ...(Array.isArray(input.schoolClass.invitedStudentIds) && input.schoolClass.invitedStudentIds.length > 0
+          ? { invitedStudentIds: input.schoolClass.invitedStudentIds }
+          : {}),
+        studentId: row.studentId,
+        studentName: row.studentName,
+        gradeAveragePct: row.gradeAveragePct,
+        gradedCount: row.gradedCount,
+        pendingMarksCount: row.pendingMarksCount,
+        assignmentCompletionPct: row.assignmentCompletionPct,
+        completedAssignmentsCount: row.completedAssignmentsCount,
+        totalAssignmentsCount: row.totalAssignmentsCount,
+        compositeScore: row.compositeScore,
+        classRank: row.classRank,
+        updatedBy: staffUser.uid,
+        createdAt: existingCreated || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      batch.set(ref, payload);
+      saved.push({
+        id: entryId,
+        ...row,
+        updatedBy: staffUser.uid,
+      });
+    }
+
+    await batch.commit();
+    return saved;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `classLeaderboardEntries/${input.schoolClass.id}`);
+  }
+}
+
+export async function recordOfficialGrade(
+  staffUser: UserProfile,
+  input: {
+    classId: string;
+    schoolId?: string;
+    orgDomain?: string;
+    gradebookId?: string;
+    gradebookName?: string;
+    workColumnId?: string;
+    assessmentId: string;
+    assessmentTitle: string;
+    sourceType: 'ASSESSMENT' | 'ASSIGNMENT' | 'GOOGLE_FORM' | 'GRADEBOOK';
+    studentId: string;
+    studentName: string;
+    score: number;
+    maxScore: number;
+    letterGrade: string;
+    remarks?: string;
+  }
+): Promise<string> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can record grades.');
+  }
+
+  const safeMax = Math.max(1, Math.min(1000, Number(input.maxScore) || 100));
+  const safeScore = Math.max(0, Math.min(safeMax, Number(input.score) || 0));
+  const rawId = input.gradebookId && input.workColumnId
+    ? `gb_${input.gradebookId.slice(0, 24)}_${input.workColumnId.slice(0, 28)}_${input.studentId.slice(0, 36)}`
+    : `${input.classId.slice(0, 36)}_${input.assessmentId.slice(0, 44)}_${input.studentId.slice(0, 40)}`;
+  const deterministicId = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const resolvedDomain = (
+    input.orgDomain ||
+    staffUser.orgDomain ||
+    staffUser.email.split('@')[1] ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  try {
+    const ref = doc(db, 'grades', deterministicId);
+    const existing = await getDoc(ref).catch(() => null);
+    const baseData: Record<string, unknown> = {
+      classId: input.classId.slice(0, 128),
+      ...(input.schoolId ? { schoolId: input.schoolId.slice(0, 128) } : {}),
+      ...(resolvedDomain ? { orgDomain: resolvedDomain.slice(0, 120) } : {}),
+      ...(input.gradebookId ? { gradebookId: input.gradebookId.slice(0, 128) } : {}),
+      ...(input.gradebookName ? { gradebookName: input.gradebookName.slice(0, 140) } : {}),
+      ...(input.workColumnId ? { workColumnId: input.workColumnId.slice(0, 128) } : {}),
+      assessmentId: input.assessmentId.slice(0, 128),
+      assessmentTitle: input.assessmentTitle.slice(0, 160),
+      sourceType: input.sourceType,
+      studentId: input.studentId.slice(0, 128),
+      studentName: input.studentName.slice(0, 120),
+      score: safeScore,
+      maxScore: safeMax,
+      letterGrade: input.letterGrade.slice(0, 10),
+      remarks: (input.remarks || '').trim().slice(0, 600),
+      recordedBy: staffUser.uid,
+      recordedByName: staffUser.displayName.slice(0, 120),
+      recordedByRole: staffUser.role,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existing && existing.exists()) {
+      await updateDoc(ref, baseData);
+    } else {
+      await setDoc(ref, {
+        ...baseData,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return deterministicId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `grades/${deterministicId}`);
+  }
+}
+
+export function normalizeDomainFromEmail(emailOrDomain?: string | null): string {
+  const clean = (emailOrDomain || '').trim().toLowerCase();
+  if (!clean) return 'edupulse.edu';
+  if (clean.includes('@')) {
+    return clean.split('@')[1] || 'edupulse.edu';
+  }
+  return clean.replace(/^https?:\/\//, '').split('/')[0];
+}
+
+export function resolveClassAllowedDomains(user: UserProfile, chosenSchool?: School): string[] {
+  const userDomain = normalizeDomainFromEmail(user.orgDomain || user.email);
+  const schoolDomains = [
+    chosenSchool?.domain || '',
+    ...(chosenSchool?.verifiedDomains || []),
+    ...(chosenSchool?.trustedDomains || []),
+  ]
+    .map((d) => normalizeDomainFromEmail(d))
+    .filter((d) => d && d !== 'edupulse.edu');
+  return Array.from(new Set([userDomain, ...schoolDomains].filter(Boolean))).slice(0, 20);
+}
+
+export async function createDomainClassWithInvite(
+  staffUser: UserProfile,
+  input: {
+    name: string;
+    gradeLevel: string;
+    subjectId: string;
+    subjectName: string;
+    school?: School;
+    room: string;
+    schedule: string;
+    visibilityScope?: 'DOMAIN_ONLY' | 'DOMAIN_AND_JOIN_CODE';
+    generateInviteCode?: boolean;
+  }
+): Promise<{ classId: string; inviteCode?: string }> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can create classes.');
+  }
+  const orgDomain = normalizeDomainFromEmail(staffUser.orgDomain || staffUser.email);
+  const allowedDomains = resolveClassAllowedDomains(staffUser, input.school);
+  const visibilityScope = input.visibilityScope || 'DOMAIN_AND_JOIN_CODE';
+  const shouldGenerateCode = input.generateInviteCode ?? visibilityScope === 'DOMAIN_AND_JOIN_CODE';
+
+  let rawCode = '';
+  let codePreview = '';
+  let codeHash = '';
+  if (shouldGenerateCode) {
+    rawCode = normalizeSchoolJoinCode(generateRandomJoinCode('CLS'));
+    codePreview = `${rawCode.slice(0, 5)}••••${rawCode.slice(-3)}`;
+    codeHash = await sha256Hex(rawCode);
+  }
+
+  const classId = await createRecord('classes', {
+    name: input.name.trim().slice(0, 100),
+    gradeLevel: input.gradeLevel.trim().slice(0, 40) || 'S2',
+    ...(input.school ? { schoolId: input.school.id, schoolName: input.school.name } : {}),
+    orgDomain,
+    allowedDomains,
+    visibilityScope,
+    ...(codePreview ? { inviteCodePreview: codePreview } : {}),
+    invitedStudentIds: [],
+    subjectId: input.subjectId,
+    subjectName: input.subjectName.slice(0, 100),
+    teacherId: staffUser.uid,
+    teacherName: staffUser.displayName.slice(0, 120),
+    room: input.room.trim().slice(0, 60),
+    schedule: input.schedule.trim().slice(0, 160),
+    status: 'ACTIVE',
+    createdBy: staffUser.uid,
+  });
+
+  if (shouldGenerateCode && codeHash) {
+    await setDoc(doc(db, 'classJoinCodes', codeHash), {
+      classId,
+      className: input.name.trim().slice(0, 100),
+      ...(input.school ? { schoolId: input.school.id, schoolName: input.school.name } : {}),
+      orgDomain,
+      teacherId: staffUser.uid,
+      teacherName: staffUser.displayName.slice(0, 120),
+      codePreview,
+      active: true,
+      usesCount: 0,
+      createdBy: staffUser.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  return { classId, inviteCode: rawCode || undefined };
+}
+
+export async function createClassJoinInvite(
+  staffUser: UserProfile,
+  schoolClass: SchoolClass
+): Promise<{ inviteCode: string; codePreview: string }> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can issue class join codes.');
+  }
+  const orgDomain = normalizeDomainFromEmail(
+    schoolClass.orgDomain || staffUser.orgDomain || staffUser.email
+  );
+  const rawCode = normalizeSchoolJoinCode(generateRandomJoinCode('CLS'));
+  const codePreview = `${rawCode.slice(0, 5)}••••${rawCode.slice(-3)}`;
+  const codeHash = await sha256Hex(rawCode);
+
+  await setDoc(doc(db, 'classJoinCodes', codeHash), {
+    classId: schoolClass.id,
+    className: schoolClass.name.slice(0, 100),
+    ...(schoolClass.schoolId ? { schoolId: schoolClass.schoolId } : {}),
+    ...(schoolClass.schoolName ? { schoolName: schoolClass.schoolName } : {}),
+    orgDomain,
+    teacherId: schoolClass.teacherId || staffUser.uid,
+    teacherName: schoolClass.teacherName || staffUser.displayName,
+    codePreview,
+    active: true,
+    usesCount: 0,
+    createdBy: staffUser.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  await updateDoc(doc(db, 'classes', schoolClass.id), {
+    inviteCodePreview: codePreview,
+    visibilityScope: 'DOMAIN_AND_JOIN_CODE',
+    updatedAt: serverTimestamp(),
+  });
+
+  return { inviteCode: rawCode, codePreview };
+}
+
+export async function redeemClassJoinCode(
+  studentUser: UserProfile,
+  rawCode: string,
+  relatedGradebookIds: string[] = []
+): Promise<{ classId: string; className: string }> {
+  const normalized = normalizeSchoolJoinCode(rawCode);
+  if (normalized.length < 6) {
+    throw new Error('Enter a valid class invite code.');
+  }
+  const codeHash = await sha256Hex(normalized);
+  const inviteRef = doc(db, 'classJoinCodes', codeHash);
+  const inviteSnap = await getDoc(inviteRef);
+  if (!inviteSnap.exists()) {
+    throw new Error('Invalid class invite code. Double-check with your teacher.');
+  }
+  const inviteData = inviteSnap.data() as ClassJoinInvite;
+  if (!inviteData.active) {
+    throw new Error('This class invite code has been deactivated by the teacher.');
+  }
+
+  const enrollmentId = `${inviteData.classId}_${studentUser.uid}`;
+  const enrollmentRef = doc(db, 'enrollments', enrollmentId);
+  const existingEnroll = await getDoc(enrollmentRef).catch(() => null);
+  if (!existingEnroll || !existingEnroll.exists()) {
+    await setDoc(enrollmentRef, {
+      classId: inviteData.classId,
+      className: inviteData.className,
+      ...(inviteData.schoolId ? { schoolId: inviteData.schoolId } : {}),
+      ...(inviteData.orgDomain ? { orgDomain: inviteData.orgDomain } : {}),
+      inviteCodeHash: codeHash,
+      studentId: studentUser.uid,
+      studentName: studentUser.displayName.slice(0, 120),
+      studentEmail: studentUser.email.slice(0, 200),
+      status: 'ACTIVE',
+      enrolledBy: studentUser.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  await updateDoc(doc(db, 'classes', inviteData.classId), {
+    invitedStudentIds: arrayUnion(studentUser.uid),
+    updatedAt: serverTimestamp(),
+  });
+
+  await updateDoc(inviteRef, {
+    usesCount: (Number(inviteData.usesCount) || 0) + 1,
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+
+  // Also add student to any related gradebooks' invitedStudentIds so connected gradebooks appear live
+  if (relatedGradebookIds.length > 0) {
+    await Promise.all(
+      relatedGradebookIds.map((gbId) =>
+        updateDoc(doc(db, 'gradebooks', gbId), {
+          invitedStudentIds: arrayUnion(studentUser.uid),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {})
+      )
+    );
+  }
+
+  return { classId: inviteData.classId, className: inviteData.className };
+}
+
+export async function createNamedGradebook(
+  staffUser: UserProfile,
+  input: {
+    title: string;
+    description?: string;
+    termLabel?: string;
+    schoolClass: SchoolClass;
+    initialColumns?: GradebookWorkColumn[];
+  }
+): Promise<string> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can create named gradebooks.');
+  }
+  const cleanTitle = input.title.trim().slice(0, 140);
+  if (cleanTitle.length < 2) {
+    throw new Error('Enter a name for the gradebook.');
+  }
+  const orgDomain = normalizeDomainFromEmail(
+    input.schoolClass.orgDomain || staffUser.orgDomain || staffUser.email
+  );
+  const allowedDomains = Array.from(
+    new Set([orgDomain, ...(input.schoolClass.allowedDomains || [])].filter(Boolean))
+  ).slice(0, 20);
+
+  return createRecord('gradebooks', {
+    title: cleanTitle,
+    ...(input.description?.trim() ? { description: input.description.trim().slice(0, 600) } : {}),
+    ...(input.termLabel?.trim() ? { termLabel: input.termLabel.trim().slice(0, 60) } : {}),
+    classId: input.schoolClass.id,
+    className: input.schoolClass.name.slice(0, 100),
+    ...(input.schoolClass.schoolId ? { schoolId: input.schoolClass.schoolId } : {}),
+    ...(input.schoolClass.schoolName ? { schoolName: input.schoolClass.schoolName } : {}),
+    orgDomain,
+    allowedDomains,
+    ...(Array.isArray(input.schoolClass.invitedStudentIds) && input.schoolClass.invitedStudentIds.length > 0
+      ? { invitedStudentIds: input.schoolClass.invitedStudentIds }
+      : {}),
+    teacherId: input.schoolClass.teacherId || staffUser.uid,
+    createdBy: staffUser.uid,
+    createdByName: staffUser.displayName.slice(0, 120),
+    createdByRole: staffUser.role,
+    workColumns: (input.initialColumns || []).slice(0, 80),
+    status: 'ACTIVE',
+  });
+}
+
+export async function addGradebookWorkColumn(
+  staffUser: UserProfile,
+  gradebook: Gradebook,
+  input: {
+    title: string;
+    category: GradebookWorkCategory;
+    maxScore: number;
+    date?: string;
+    weightPct?: number;
+  }
+): Promise<GradebookWorkColumn> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can add work columns to a gradebook.');
+  }
+  const cleanTitle = input.title.trim().slice(0, 120);
+  if (!cleanTitle) {
+    throw new Error('Work column name is required (e.g. Quiz 1 or Midterm Exam).');
+  }
+  const newCol: GradebookWorkColumn = {
+    id: `col_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    title: cleanTitle,
+    category: input.category,
+    maxScore: Math.max(1, Math.min(1000, Number(input.maxScore) || 100)),
+    ...(input.date ? { date: input.date } : {}),
+    ...(typeof input.weightPct === 'number' && input.weightPct > 0
+      ? { weightPct: Math.min(100, Math.round(input.weightPct)) }
+      : {}),
+  };
+  const nextCols = [...(gradebook.workColumns || []), newCol].slice(0, 80);
+  await updateRecord('gradebooks', gradebook.id, { workColumns: nextCols });
+  return newCol;
+}
+
+export async function removeGradebookWorkColumn(
+  staffUser: UserProfile,
+  gradebook: Gradebook,
+  columnId: string
+): Promise<void> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can edit gradebook columns.');
+  }
+  const nextCols = (gradebook.workColumns || []).filter((c) => c.id !== columnId);
+  await updateRecord('gradebooks', gradebook.id, { workColumns: nextCols });
+}
+
+export async function recordGradebookWorkMark(
+  staffUser: UserProfile,
+  input: {
+    gradebook: Gradebook;
+    workColumn: GradebookWorkColumn;
+    studentId: string;
+    studentName: string;
+    score: number;
+    remarks?: string;
+    letterGrade: string;
+  }
+): Promise<string> {
+  return recordOfficialGrade(staffUser, {
+    classId: input.gradebook.classId,
+    schoolId: input.gradebook.schoolId,
+    orgDomain: input.gradebook.orgDomain,
+    gradebookId: input.gradebook.id,
+    gradebookName: input.gradebook.title,
+    workColumnId: input.workColumn.id,
+    assessmentId: input.workColumn.id,
+    assessmentTitle: input.workColumn.title,
+    sourceType: 'GRADEBOOK',
+    studentId: input.studentId,
+    studentName: input.studentName,
+    score: input.score,
+    maxScore: input.workColumn.maxScore,
+    letterGrade: input.letterGrade,
+    remarks: input.remarks,
+  });
+}
+
+function generateAttendanceCodeToken(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+    const bytes = new Uint8Array(6);
+    globalThis.crypto.getRandomValues(bytes);
+    for (let i = 0; i < 6; i += 1) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    return out;
+  }
+  for (let i = 0; i < 6; i += 1) {
+    out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return out;
+}
+
+export async function createSecureAttendanceSession(
+  staffUser: UserProfile,
+  schoolClass: SchoolClass,
+  sessionDate: string,
+  durationMinutes = 20
+): Promise<{ session: AttendanceSession; qrToken: string }> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can open SmartAttend sessions.');
+  }
+  const safeDuration = Math.max(5, Math.min(180, Number(durationMinutes) || 20));
+  const expiresMs = Date.now() + safeDuration * 60_000;
+  const expiresAt = new Date(expiresMs).toISOString();
+  const expiresAtTs = Timestamp.fromMillis(expiresMs);
+
+  const qrToken = generateAttendanceCodeToken();
+  const tokenHash = await sha256Hex(qrToken);
+  const orgDomain = normalizeDomainFromEmail(
+    schoolClass.orgDomain || staffUser.orgDomain || staffUser.email
+  );
+  const allowedDomains = Array.from(
+    new Set([orgDomain, ...(schoolClass.allowedDomains || [])].filter(Boolean))
+  ).slice(0, 20);
+  const invitedStudentIds = Array.isArray(schoolClass.invitedStudentIds)
+    ? schoolClass.invitedStudentIds.slice(0, 1000)
+    : [];
+
+  const sessionRef = doc(collection(db, 'attendanceSessions'));
+  const sessionId = sessionRef.id;
+  const batch = writeBatch(db);
+
+  batch.set(sessionRef, {
+    classId: schoolClass.id,
+    className: schoolClass.name.slice(0, 100),
+    teacherId: staffUser.uid,
+    sessionDate: sessionDate.slice(0, 20),
+    tokenHash,
+    expiresAt,
+    expiresAtTs,
+    status: 'OPEN',
+    orgDomain,
+    allowedDomains,
+    ...(invitedStudentIds.length > 0 ? { invitedStudentIds } : {}),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'attendanceSessionSecrets', sessionId), {
+    sessionId,
+    classId: schoolClass.id,
+    teacherId: staffUser.uid,
+    qrToken,
+    tokenHash,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'attendanceCodeTickets', tokenHash), {
+    sessionId,
+    classId: schoolClass.id,
+    className: schoolClass.name.slice(0, 100),
+    teacherId: staffUser.uid,
+    sessionDate: sessionDate.slice(0, 20),
+    expiresAt,
+    expiresAtTs,
+    status: 'OPEN',
+    active: true,
+    orgDomain,
+    allowedDomains,
+    ...(invitedStudentIds.length > 0 ? { invitedStudentIds } : {}),
+    createdBy: staffUser.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+
+  return {
+    qrToken,
+    session: {
+      id: sessionId,
+      classId: schoolClass.id,
+      className: schoolClass.name.slice(0, 100),
+      teacherId: staffUser.uid,
+      sessionDate: sessionDate.slice(0, 20),
+      tokenHash,
+      expiresAt,
+      expiresAtTs,
+      status: 'OPEN',
+      orgDomain,
+      allowedDomains,
+      ...(invitedStudentIds.length > 0 ? { invitedStudentIds } : {}),
+    },
+  };
+}
+
+export async function toggleSecureAttendanceSessionStatus(
+  staffUser: UserProfile,
+  session: AttendanceSession,
+  nextStatus: 'OPEN' | 'CLOSED'
+): Promise<void> {
+  if (staffUser.role !== 'TEACHER' && staffUser.role !== 'ADMINISTRATOR') {
+    throw new Error('Only Teachers and Administrators can update attendance sessions.');
+  }
+  await updateDoc(doc(db, 'attendanceSessions', session.id), {
+    status: nextStatus,
+    updatedAt: serverTimestamp(),
+  });
+  if (session.tokenHash) {
+    await updateDoc(doc(db, 'attendanceCodeTickets', session.tokenHash), {
+      status: nextStatus,
+      active: nextStatus === 'OPEN',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+}
+
+export async function submitStudentAttendanceCheckIn(
+  studentUser: UserProfile,
+  rawInput: string,
+  liveSessions: AttendanceSession[],
+  liveRecords: AttendanceRecord[]
+): Promise<{ status: 'CHECKED_IN' | 'ALREADY_CHECKED_IN'; className: string; sessionDate: string }> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error('Enter your 6-character attendance code or scan a QR code.');
+  }
+  const cleanToken = (trimmed.includes(':') ? trimmed.split(':').pop() || trimmed : trimmed)
+    .trim()
+    .toUpperCase();
+  if (cleanToken.length < 4) {
+    throw new Error('Attendance code is incomplete. Enter the full classroom code.');
+  }
+
+  const codeHash = await sha256Hex(cleanToken);
+  let targetSessionId = '';
+  let targetClassId = '';
+  let targetClassName = '';
+  let targetSessionDate = '';
+  let targetExpiresAt = '';
+  let targetStatus: 'OPEN' | 'CLOSED' = 'CLOSED';
+  let hasHashedTicket = false;
+
+  const ticketSnap = await getDoc(doc(db, 'attendanceCodeTickets', codeHash)).catch(() => null);
+  if (ticketSnap && ticketSnap.exists()) {
+    const ticket = ticketSnap.data() as AttendanceCodeTicket;
+    targetSessionId = ticket.sessionId;
+    targetClassId = ticket.classId;
+    targetClassName = ticket.className;
+    targetSessionDate = ticket.sessionDate;
+    targetExpiresAt = ticket.expiresAt;
+    targetStatus = ticket.active && ticket.status === 'OPEN' ? 'OPEN' : 'CLOSED';
+    hasHashedTicket = true;
+  } else {
+    const legacyMatch = liveSessions.find(
+      (s) =>
+        s.status === 'OPEN' &&
+        ((s.qrToken && s.qrToken.toUpperCase() === cleanToken) || s.id === trimmed)
+    );
+    if (legacyMatch) {
+      targetSessionId = legacyMatch.id;
+      targetClassId = legacyMatch.classId;
+      targetClassName = legacyMatch.className;
+      targetSessionDate = legacyMatch.sessionDate;
+      targetExpiresAt = legacyMatch.expiresAt;
+      targetStatus = legacyMatch.status;
+    }
+  }
+
+  if (!targetSessionId || targetStatus !== 'OPEN') {
+    throw new Error(
+      'No open attendance session matches that code. Double-check the code or ask your teacher if the session was closed.'
+    );
+  }
+  if (targetExpiresAt && new Date(targetExpiresAt).getTime() < Date.now()) {
+    throw new Error('This attendance code has expired. Ask your teacher to open a new session.');
+  }
+
+  const deterministicId = `${targetSessionId}_${studentUser.uid}`;
+  const alreadyPresent = liveRecords.some(
+    (r) => r.id === deterministicId || (r.sessionId === targetSessionId && r.studentId === studentUser.uid)
+  );
+  if (alreadyPresent) {
+    return {
+      status: 'ALREADY_CHECKED_IN',
+      className: targetClassName || 'your class',
+      sessionDate: targetSessionDate,
+    };
+  }
+
+  const orgDomain = normalizeDomainFromEmail(studentUser.orgDomain || studentUser.email);
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, 'attendanceRecords', deterministicId), {
+    sessionId: targetSessionId,
+    classId: targetClassId,
+    className: targetClassName,
+    ...(studentUser.schoolId ? { schoolId: studentUser.schoolId } : {}),
+    ...(orgDomain ? { orgDomain } : {}),
+    ...(hasHashedTicket ? { submittedTokenHash: codeHash } : {}),
+    studentId: studentUser.uid,
+    studentName: studentUser.displayName,
+    status: 'PRESENT',
+    method: 'QR_SCAN',
+    markedBy: studentUser.uid,
+    sessionDate: targetSessionDate,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(collection(db, 'attendanceAuditLogs')), {
+    recordId: deterministicId,
+    sessionId: targetSessionId,
+    classId: targetClassId,
+    studentId: studentUser.uid,
+    previousStatus: 'UNMARKED',
+    newStatus: 'PRESENT',
+    reason: 'Verified student QR / attendance code check-in',
+    actorId: studentUser.uid,
+    actorName: studentUser.displayName,
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.toLowerCase().includes('permission') || rawMsg.toLowerCase().includes('insufficient')) {
+      throw new Error(
+        'Check-in denied: ensure you are enrolled in this class (or signed into the same school domain) and the code is still open.'
+      );
+    }
+    throw err;
+  }
+
+  return {
+    status: 'CHECKED_IN',
+    className: targetClassName || 'your class',
+    sessionDate: targetSessionDate,
+  };
+}
+
 
 
 

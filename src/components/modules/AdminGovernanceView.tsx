@@ -680,8 +680,8 @@ export const AdminGovernanceView: React.FC<
               <div className="flex items-center gap-4">
                 <MemphisIllustration
                   scene="governance"
-                  className="hidden h-20 w-28 shrink-0 sm:block"
-                  imgClassName="h-full w-full object-contain bg-white p-1"
+                  className="hidden h-20 w-32 shrink-0 sm:block"
+                  imgClassName="h-full w-full object-cover"
                 />
                 <div>
                   <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
@@ -2164,9 +2164,9 @@ export const AdminGovernanceView: React.FC<
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center gap-4">
               <MemphisIllustration
-                scene="governance"
-                className="hidden h-20 w-28 shrink-0 sm:block"
-                imgClassName="h-full w-full object-contain bg-white p-1"
+                scene="academics"
+                className="hidden h-20 w-32 shrink-0 sm:block"
+                imgClassName="h-full w-full object-cover"
               />
               <div>
                 <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
@@ -2300,13 +2300,20 @@ export const AdminGovernanceView: React.FC<
       {section === 'reports' && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div>
-              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-                School-Wide Analytics & AI Operational Insights
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Aggregated metrics only — private StudentWell reflections are never included in operational reports
-              </p>
+            <div className="flex items-center gap-4">
+              <MemphisIllustration
+                scene="reports"
+                className="hidden h-18 w-28 shrink-0 sm:block"
+                imgClassName="h-full w-full object-cover"
+              />
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                  School-Wide Analytics &amp; AI Operational Insights
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Aggregated metrics only — private StudentWell reflections are never included in operational reports
+                </p>
+              </div>
             </div>
             <div className="flex gap-2">
               <button
@@ -2392,13 +2399,20 @@ export const AdminGovernanceView: React.FC<
       {section === 'audit' && (
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div>
-              <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-                Governance Audit Logs & Campus Thresholds
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Immutable trace of administrative role changes, result approvals, and policy updates
-              </p>
+            <div className="flex items-center gap-4">
+              <MemphisIllustration
+                scene="audit_governance"
+                className="hidden h-18 w-28 shrink-0 sm:block"
+                imgClassName="h-full w-full object-cover"
+              />
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                  Governance Audit Logs &amp; Campus Thresholds
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Immutable trace of administrative role changes, result approvals, and policy updates
+                </p>
+              </div>
             </div>
             <div className="flex items-center gap-2 text-xs">
               <span>Attendance Alert %:</span>

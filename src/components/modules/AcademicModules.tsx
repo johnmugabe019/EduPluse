@@ -4,14 +4,18 @@ import {
   Award,
   BookOpen,
   CalendarDays,
+  Check,
   CheckCircle2,
   ClipboardList,
+  Copy,
   Download,
   ExternalLink,
   FileSpreadsheet,
   FileUp,
   FolderOpen,
   GraduationCap,
+  KeyRound,
+  Lock,
   Plus,
   Printer,
   RefreshCw,
@@ -21,14 +25,23 @@ import {
   UploadCloud,
   Users,
 } from 'lucide-react';
-import { addDoc, collection, serverTimestamp, updateDoc, doc } from 'firebase/firestore';
+import { addDoc, arrayUnion, collection, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { callServerAI, connectWorkspaceScopes, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
+  createClassJoinInvite,
+  createDomainClassWithInvite,
   createRecord,
   logAuditEvent,
+  normalizeDomainFromEmail,
+  recordOfficialGrade,
+  redeemClassJoinCode,
+  syncClassLeaderboardSnapshot,
   syncGoogleClassroomCourseAndRoster,
   updateRecord,
 } from '../../lib/firestoreService';
+import { trackAsyncActivity } from '../../lib/portalActivityBus';
+import { MyLearningLeaderboardPanel } from './MyLearningLeaderboardPanel';
+import { NamedGradebooksPanel } from './NamedGradebooksPanel';
 import { ClassicProportionPieChart, ProportionPieSlice } from '../ClassicProportionPieChart';
 import {
   BrandLogo,
@@ -62,7 +75,9 @@ import {
   Assessment,
   Assignment,
   AttendanceRecord,
+  ClassLeaderboardEntry,
   Enrollment,
+  Gradebook,
   GradeRecord,
   PortalTab,
   School,
@@ -73,7 +88,13 @@ import {
   UserProfile,
 } from '../../types/academic';
 import { DualFileUploadPicker } from '../DualFileUploadPicker';
-import { IllustratedEmptyState, MemphisIllustration } from '../MemphisIllustration';
+import {
+  CampusEditorialArtwork,
+  DomainCharacterBrand,
+  IllustratedEmptyState,
+  MemphisIllustration,
+} from '../MemphisIllustration';
+import { isPersonalDomain } from '../../lib/policyEngine';
 
 interface EarlyWarningReport {
   cohortHealthScore: number;
@@ -336,11 +357,28 @@ export const OverviewDashboard: React.FC<
               />
             );
           })()}
-          <MemphisIllustration
-            scene={isStudent ? 'study' : 'teaching'}
-            className="hidden h-20 w-28 shrink-0 lg:block"
-            imgClassName="h-full w-full object-contain bg-white p-1"
-          />
+          {(() => {
+            const matchedSchool = schools.find((s) => s.id === user.schoolId);
+            const emailDom = user.orgDomain || (user.email.includes('@') ? user.email.split('@')[1] : '');
+            const isCustomDomain = !isHomeAccount && Boolean(emailDom) && !isPersonalDomain(emailDom);
+            const domainBrand: DomainCharacterBrand | undefined = isCustomDomain
+              ? {
+                  schoolName: matchedSchool?.name || user.schoolName || 'Verified Campus',
+                  domain: matchedSchool?.domain || emailDom,
+                  code: matchedSchool?.code,
+                  accentColor: matchedSchool?.brandAccentColor,
+                  isCustomDomain: true,
+                }
+              : undefined;
+            return (
+              <CampusEditorialArtwork
+                variant="welcome"
+                role={user.role}
+                domainBrand={domainBrand}
+                className="hidden h-24 w-44 shrink-0 lg:block"
+              />
+            );
+          })()}
           <div className="min-w-0 flex-1">
             <div className={`truncate text-xs font-semibold uppercase tracking-wider ${palette.primaryText}`}>
               {palette.label} · {user.email}
@@ -655,6 +693,12 @@ export const ClassesAndLearningView: React.FC<
     classes: SchoolClass[];
     subjects: Subject[];
     enrollments: Enrollment[];
+    assignments?: Assignment[];
+    assessments?: Assessment[];
+    submissions?: Submission[];
+    grades?: GradeRecord[];
+    gradebooks?: Gradebook[];
+    leaderboardEntries?: ClassLeaderboardEntry[];
     allUsers: UserProfile[];
     schools?: School[];
     onNavigateTab?: (tab: PortalTab) => void;
@@ -667,18 +711,34 @@ export const ClassesAndLearningView: React.FC<
   classes,
   subjects,
   enrollments,
+  assignments = [],
+  assessments = [],
+  submissions = [],
+  grades = [],
+  gradebooks = [],
+  leaderboardEntries = [],
   allUsers,
   schools = [],
   onNavigateTab,
 }) => {
   const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
+  const userDomain = useMemo(() => normalizeDomainFromEmail(user.orgDomain || user.email), [user.orgDomain, user.email]);
   const [name, setName] = useState('');
   const [gradeLevel, setGradeLevel] = useState('S2');
   const [subjectId, setSubjectId] = useState(subjects[0]?.id || '');
   const [classSchoolId, setClassSchoolId] = useState(user.schoolId || schools[0]?.id || '');
   const [room, setRoom] = useState('Room 101');
   const [schedule, setSchedule] = useState('Mon / Wed · 09:00 AM');
+  const [visibilityScope, setVisibilityScope] = useState<'DOMAIN_ONLY' | 'DOMAIN_AND_JOIN_CODE'>(
+    'DOMAIN_AND_JOIN_CODE'
+  );
   const [saving, setSaving] = useState(false);
+  const [latestInvite, setLatestInvite] = useState<{ className: string; code: string } | null>(null);
+  const [copiedInviteKey, setCopiedInviteKey] = useState<string | null>(null);
+  const [generatingInviteClassId, setGeneratingInviteClassId] = useState<string | null>(null);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [joiningClass, setJoiningClass] = useState(false);
+  const [classroomHeroError, setClassroomHeroError] = useState(false);
 
   // Enroll student state
   const [selectedClassId, setSelectedClassId] = useState('');
@@ -721,31 +781,33 @@ export const ClassesAndLearningView: React.FC<
   const handleImportCourseToCampus = async (course: ClassroomCourse) => {
     setSyncingCourseId(course.id);
     try {
-      let roster: ClassroomStudent[] = [];
-      if (selectedCourseId === course.id && courseRoster.length > 0) {
-        roster = courseRoster;
-      } else {
-        try {
-          roster = await listClassroomStudents(course.id);
-          setSelectedCourseId(course.id);
-          setCourseRoster(roster);
-        } catch {
-          roster = [];
+      await trackAsyncActivity(`Syncing "${course.name}" from Google Classroom...`, async () => {
+        let roster: ClassroomStudent[] = [];
+        if (selectedCourseId === course.id && courseRoster.length > 0) {
+          roster = courseRoster;
+        } else {
+          try {
+            roster = await listClassroomStudents(course.id);
+            setSelectedCourseId(course.id);
+            setCourseRoster(roster);
+          } catch {
+            roster = [];
+          }
         }
-      }
 
-      const result = await syncGoogleClassroomCourseAndRoster(
-        user,
-        course,
-        roster,
-        schools,
-        subjects,
-        allUsers
-      );
-      notify(
-        `Synced "${course.name}" & ${result.syncedStudentsCount} student roster record(s) into EduPulse & SmartAttend!`,
-        'success'
-      );
+        const result = await syncGoogleClassroomCourseAndRoster(
+          user,
+          course,
+          roster,
+          schools,
+          subjects,
+          allUsers
+        );
+        notify(
+          `Synced "${course.name}" & ${result.syncedStudentsCount} student roster record(s) into EduPulse & SmartAttend!`,
+          'success'
+        );
+      });
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Failed to sync Classroom course.', 'error');
     } finally {
@@ -757,32 +819,34 @@ export const ClassesAndLearningView: React.FC<
     setSyncingAllCourses(true);
     setGClassroomError(null);
     try {
-      const coursesToSync = gCourses.length > 0 ? gCourses : await listClassroomCourses();
-      if (gCourses.length === 0) setGCourses(coursesToSync);
-      let totalCourses = 0;
-      let totalStudents = 0;
-      for (const course of coursesToSync) {
-        let roster: ClassroomStudent[] = [];
-        try {
-          roster = await listClassroomStudents(course.id);
-        } catch {
-          roster = [];
+      await trackAsyncActivity('Syncing Google Classroom courses & rosters...', async () => {
+        const coursesToSync = gCourses.length > 0 ? gCourses : await listClassroomCourses();
+        if (gCourses.length === 0) setGCourses(coursesToSync);
+        let totalCourses = 0;
+        let totalStudents = 0;
+        for (const course of coursesToSync) {
+          let roster: ClassroomStudent[] = [];
+          try {
+            roster = await listClassroomStudents(course.id);
+          } catch {
+            roster = [];
+          }
+          const synced = await syncGoogleClassroomCourseAndRoster(
+            user,
+            course,
+            roster,
+            schools,
+            subjects,
+            allUsers
+          );
+          totalCourses += 1;
+          totalStudents += synced.syncedStudentsCount;
         }
-        const synced = await syncGoogleClassroomCourseAndRoster(
-          user,
-          course,
-          roster,
-          schools,
-          subjects,
-          allUsers
+        notify(
+          `Synced ${totalCourses} Google Classroom class(es) and ${totalStudents} student attendance roster record(s)!`,
+          'success'
         );
-        totalCourses += 1;
-        totalStudents += synced.syncedStudentsCount;
-      }
-      notify(
-        `Synced ${totalCourses} Google Classroom class(es) and ${totalStudents} student attendance roster record(s)!`,
-        'success'
-      );
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Unable to sync Google Classroom courses.';
       if (msg === 'WORKSPACE_AUTH_REQUIRED') {
@@ -831,6 +895,17 @@ export const ClassesAndLearningView: React.FC<
     });
   };
 
+  const handleCopyInviteCode = async (code: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedInviteKey(key);
+      window.setTimeout(() => setCopiedInviteKey((cur) => (cur === key ? null : cur)), 2000);
+      notify('Class invite code copied to clipboard.', 'success');
+    } catch {
+      notify('Unable to copy automatically — please copy the code shown.', 'info');
+    }
+  };
+
   const handleCreateClass = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !subjectId) {
@@ -841,25 +916,63 @@ export const ClassesAndLearningView: React.FC<
     try {
       const subj = subjects.find((s) => s.id === subjectId);
       const chosenSchool = schools.find((s) => s.id === (classSchoolId || user.schoolId));
-      await createRecord('classes', {
-        name: name.trim(),
+      const createdName = name.trim();
+      const result = await createDomainClassWithInvite(user, {
+        name: createdName,
         gradeLevel,
         subjectId,
         subjectName: subj?.name || 'Subject',
-        ...(chosenSchool ? { schoolId: chosenSchool.id, schoolName: chosenSchool.name } : {}),
-        teacherId: user.uid,
-        teacherName: user.displayName,
+        school: chosenSchool,
         room: room.trim(),
         schedule: schedule.trim(),
-        status: 'ACTIVE',
-        createdBy: user.uid,
+        visibilityScope,
+        generateInviteCode: visibilityScope === 'DOMAIN_AND_JOIN_CODE',
       });
       setName('');
-      notify('Class created successfully.', 'success');
+      if (result.inviteCode) {
+        setLatestInvite({ className: createdName, code: result.inviteCode });
+        notify(`Class "${createdName}" created for @${userDomain} with invite code ${result.inviteCode}.`, 'success');
+      } else {
+        notify(`Domain-private class "${createdName}" created for @${userDomain}.`, 'success');
+      }
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to create class.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleIssueInviteForClass = async (schoolClass: SchoolClass) => {
+    setGeneratingInviteClassId(schoolClass.id);
+    try {
+      const res = await createClassJoinInvite(user, schoolClass);
+      setLatestInvite({ className: schoolClass.name, code: res.inviteCode });
+      notify(`Invite code ${res.inviteCode} ready for "${schoolClass.name}".`, 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to generate class invite code.', 'error');
+    } finally {
+      setGeneratingInviteClassId(null);
+    }
+  };
+
+  const handleRedeemJoinCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinCodeInput.trim()) return;
+    setJoiningClass(true);
+    try {
+      await trackAsyncActivity('Verifying invite code & joining class...', async () => {
+        const res = await redeemClassJoinCode(
+          user,
+          joinCodeInput,
+          gradebooks.map((g) => g.id)
+        );
+        setJoinCodeInput('');
+        notify(`Enrolled in "${res.className}"!`, 'success');
+      });
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to join class with that code.', 'error');
+    } finally {
+      setJoiningClass(false);
     }
   };
 
@@ -876,29 +989,209 @@ export const ClassesAndLearningView: React.FC<
         {
           classId: cls.id,
           className: cls.name,
+          ...(cls.schoolId ? { schoolId: cls.schoolId } : {}),
+          ...(cls.orgDomain ? { orgDomain: cls.orgDomain } : {}),
           studentId: st.uid,
           studentName: st.displayName,
+          studentEmail: st.email,
           status: 'ACTIVE',
           enrolledBy: user.uid,
         },
         `${cls.id}_${st.uid}`
       );
+      await updateDoc(doc(db, 'classes', cls.id), {
+        invitedStudentIds: arrayUnion(st.uid),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      const matchingBooks = gradebooks.filter((gb) => gb.classId === cls.id);
+      if (matchingBooks.length > 0) {
+        await Promise.all(
+          matchingBooks.map((gb) =>
+            updateDoc(doc(db, 'gradebooks', gb.id), {
+              invitedStudentIds: arrayUnion(st.uid),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {})
+          )
+        );
+      }
       notify(`Enrolled ${st.displayName} into ${cls.name}.`, 'success');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Failed to enroll student.', 'error');
     }
   };
 
+  const myEnrolledClassCount = useMemo(() => {
+    const enrolledIds = new Set(
+      enrollments.filter((e) => e.studentId === user.uid && e.status === 'ACTIVE').map((e) => e.classId)
+    );
+    return classes.filter((c) => enrolledIds.has(c.id)).length || classes.length;
+  }, [classes, enrollments, user.uid]);
+
+  const myRecordedMarksCount = useMemo(
+    () => grades.filter((g) => g.studentId === user.uid).length,
+    [grades, user.uid]
+  );
+
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-          {user.role === 'STUDENT' ? 'My Learning & Enrolled Courses' : 'Classes & Student Rosters'}
-        </h2>
-        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          {classes.length} active classes · {enrollments.length} roster enrollments
-        </p>
-      </div>
+      {user.role === 'STUDENT' ? (
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="grid items-stretch lg:grid-cols-12">
+            <div className="flex flex-col justify-between p-6 lg:col-span-7">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <Lock className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  <span>@{userDomain} Workspace</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Student Learning &amp; Verified Marks</span>
+                </div>
+                <h2 className="mt-2 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white [text-wrap:balance]">
+                  My Learning &amp; Class Rankings
+                </h2>
+                <p className="mt-1.5 max-w-xl text-sm text-slate-600 dark:text-slate-300">
+                  Track your classmates leaderboard rank, join private teacher classes with an invite code, and review
+                  your recorded gradebook percentages.
+                </p>
+
+                <div className="mt-4 grid grid-cols-3 gap-4 border-y border-slate-200/80 py-3 dark:border-slate-800">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Active Classes</div>
+                    <div className="mt-0.5 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {myEnrolledClassCount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">My Recorded Marks</div>
+                    <div className="mt-0.5 font-mono text-xl font-bold tabular-nums text-teal-600 dark:text-teal-400">
+                      {myRecordedMarksCount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Connected Gradebooks</div>
+                    <div className="mt-0.5 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+                      {gradebooks.length}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleRedeemJoinCode} className="mt-4 flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    value={joinCodeInput}
+                    onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                    placeholder="Enter private class invite code (e.g. CLS-ABCD12)"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-teal-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={joiningClass || !joinCodeInput.trim()}
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-50 ${palette.primaryBg}`}
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{joiningClass ? 'Joining...' : 'Join Class'}</span>
+                </button>
+              </form>
+            </div>
+
+            <div className="relative min-h-[190px] bg-slate-100 lg:col-span-5 dark:bg-slate-950">
+              {!classroomHeroError ? (
+                <img
+                  src="/src/assets/images/alegria_student_learning_1796477272172.jpg"
+                  alt="Students collaborating in Alegria Corporate Memphis flat art inside EduPulse My Learning"
+                  referrerPolicy="no-referrer"
+                  onError={() => setClassroomHeroError(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full items-center justify-center bg-gradient-to-br from-teal-600/20 to-slate-900/20 p-6 text-center text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  EduPulse Student Learning Workspace
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-4">
+              <MemphisIllustration
+                scene="classes_roster"
+                className="hidden h-16 w-28 shrink-0 sm:block"
+                imgClassName="h-full w-full object-cover"
+              />
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+                  Classes, Rosters &amp; Domain Access
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono tabular-nums">{classes.length}</span> classes ·{' '}
+                  <span className="font-mono tabular-nums">{enrollments.length}</span> roster enrollments ·{' '}
+                  <span className="font-mono tabular-nums">{grades.length}</span> recorded marks · Locked to @
+                  {userDomain}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <Lock className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              <span>Domain-Scoped Visibility</span>
+            </div>
+          </div>
+
+          {latestInvite && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-300/70 bg-teal-50/70 px-4 py-3 text-xs dark:border-teal-500/30 dark:bg-teal-950/30">
+              <div>
+                <span className="font-semibold text-teal-900 dark:text-teal-200">
+                  Invite code for {latestInvite.className}:
+                </span>{' '}
+                <code className="ml-1 rounded bg-white px-2 py-0.5 font-mono font-bold text-teal-700 dark:bg-slate-900 dark:text-teal-300">
+                  {latestInvite.code}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyInviteCode(latestInvite.code, 'latest')}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-teal-600 px-3 py-1.5 font-semibold text-white hover:bg-teal-700"
+              >
+                {copiedInviteKey === 'latest' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedInviteKey === 'latest' ? 'Copied' : 'Copy Code'}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <MyLearningLeaderboardPanel
+        user={user}
+        palette={palette}
+        notify={notify}
+        classes={classes}
+        enrollments={enrollments}
+        assignments={assignments}
+        assessments={assessments}
+        submissions={submissions}
+        grades={grades}
+        leaderboardEntries={leaderboardEntries}
+        allUsers={allUsers}
+      />
+
+      {user.role === 'STUDENT' && (
+        <NamedGradebooksPanel
+          user={user}
+          palette={palette}
+          notify={notify}
+          askConfirm={askConfirm}
+          classes={classes}
+          gradebooks={gradebooks}
+          grades={grades}
+          enrollments={enrollments}
+          allUsers={allUsers}
+          assessments={assessments}
+          compactStudentMode
+        />
+      )}
 
       {isStaff && (
         <div className="grid gap-6 lg:grid-cols-2">
@@ -906,9 +1199,14 @@ export const ClassesAndLearningView: React.FC<
             onSubmit={handleCreateClass}
             className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
           >
-            <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-              Create New Class Section
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Create Domain-Private Class
+              </h3>
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Scoped to @{userDomain}
+              </span>
+            </div>
             <div className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
               <input
                 required
@@ -947,13 +1245,23 @@ export const ClassesAndLearningView: React.FC<
                 placeholder="Schedule"
                 className="rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950"
               />
+              <select
+                value={visibilityScope}
+                onChange={(e) =>
+                  setVisibilityScope(e.target.value as 'DOMAIN_ONLY' | 'DOMAIN_AND_JOIN_CODE')
+                }
+                className="rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950"
+              >
+                <option value="DOMAIN_AND_JOIN_CODE">Same Domain + Invite Join Code</option>
+                <option value="DOMAIN_ONLY">Same Domain Users Only</option>
+              </select>
               {schools.length > 0 && (
                 <select
                   value={classSchoolId}
                   onChange={(e) => setClassSchoolId(e.target.value)}
-                  className="rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950"
+                  className="sm:col-span-2 rounded-xl border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-950"
                 >
-                  <option value="">All Partner Schools</option>
+                  <option value="">All Campus Schools on @{userDomain}</option>
                   {schools
                     .filter((s) => s.status === 'ACTIVE')
                     .map((s) => (
@@ -970,7 +1278,7 @@ export const ClassesAndLearningView: React.FC<
               className={`mt-4 inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${palette.primaryBg}`}
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{saving ? 'Creating...' : 'Create Class'}</span>
+              <span>{saving ? 'Creating...' : 'Create Private Class'}</span>
             </button>
           </form>
 
@@ -1024,6 +1332,7 @@ export const ClassesAndLearningView: React.FC<
         {classes.map((c) => {
           const enrolledCount = enrollments.filter((e) => e.classId === c.id && e.status === 'ACTIVE').length;
           const isGoogleSynced = c.externalSource === 'GOOGLE_CLASSROOM';
+          const domainLabel = c.orgDomain || userDomain;
           return (
             <div
               key={c.id}
@@ -1032,14 +1341,17 @@ export const ClassesAndLearningView: React.FC<
               <div>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      <span>
-                        {c.gradeLevel} · {c.subjectName || 'Course'}
-                      </span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>{c.gradeLevel}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">{c.subjectName || 'Course'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>@{domainLabel}</span>
                       {isGoogleSynced && (
-                        <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
-                          Google Classroom
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-blue-600 dark:text-blue-400">Google Classroom</span>
+                        </>
                       )}
                     </div>
                     <h4 className="mt-1 truncate font-display text-base font-bold text-slate-900 dark:text-white">
@@ -1049,22 +1361,36 @@ export const ClassesAndLearningView: React.FC<
                   <BookOpen className={`h-4 w-4 shrink-0 ${palette.primaryText}`} />
                 </div>
                 <div className="mt-3 space-y-1 text-xs text-slate-600 dark:text-slate-400">
-                  <div>School: {c.schoolName || 'EduPulse Inter-School Network'}</div>
+                  <div>School: {c.schoolName || 'EduPulse Campus Network'}</div>
                   <div>Teacher: {c.teacherName}</div>
                   <div>Room: {c.room || 'Campus'}</div>
                   <div>Schedule: {c.schedule || 'Standard Timetable'}</div>
-                  <div className="font-mono text-[11px] text-slate-500">{enrolledCount} enrolled students</div>
+                  <div className="font-mono text-[11px] tabular-nums text-slate-500">
+                    {enrolledCount} enrolled students
+                    {c.inviteCodePreview ? ` · Code ${c.inviteCodePreview}` : ''}
+                  </div>
                 </div>
               </div>
-              {isStaff && onNavigateTab && (
-                <div className="mt-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+              {isStaff && (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  {onNavigateTab && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab('attendance')}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span>SmartAttend ({enrolledCount})</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onNavigateTab('attendance')}
-                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                    onClick={() => void handleIssueInviteForClass(c)}
+                    disabled={generatingInviteClassId === c.id}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
-                    <Users className="h-3.5 w-3.5" />
-                    <span>Take SmartAttend Attendance ({enrolledCount})</span>
+                    <KeyRound className="h-3 w-3" />
+                    <span>{generatingInviteClassId === c.id ? 'Issuing...' : 'Issue Invite Code'}</span>
                   </button>
                 </div>
               )}
@@ -1073,7 +1399,9 @@ export const ClassesAndLearningView: React.FC<
         })}
         {classes.length === 0 && (
           <div className="col-span-full rounded-2xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500 dark:border-slate-800">
-            No classes created yet. Administrators can seed starter EduPulse Network classes from the Admin portal.
+            {user.role === 'STUDENT'
+              ? `No classes found for @${userDomain} yet. Ask your teacher for a class invite code above.`
+              : `No domain classes created yet for @${userDomain}. Create your first private class above.`}
           </div>
         )}
       </div>
@@ -1251,8 +1579,24 @@ export const AssignmentsView: React.FC<
     classes: SchoolClass[];
     assignments: Assignment[];
     submissions: Submission[];
+    enrollments?: Enrollment[];
+    assessments?: Assessment[];
+    grades?: GradeRecord[];
+    allUsers?: UserProfile[];
   }
-> = ({ user, palette, notify, askConfirm, classes, assignments, submissions }) => {
+> = ({
+  user,
+  palette,
+  notify,
+  askConfirm,
+  classes,
+  assignments,
+  submissions,
+  enrollments = [],
+  assessments = [],
+  grades = [],
+  allUsers = [],
+}) => {
   const isStaff = user.role === 'TEACHER' || user.role === 'ADMINISTRATOR';
 
   // Teacher create assignment
@@ -1511,6 +1855,10 @@ export const AssignmentsView: React.FC<
   };
 
   const handleGradeSubmission = async (sub: Submission, maxPts: number) => {
+    if (!isStaff) {
+      notify('Only Teachers and Administrators can grade submissions.', 'error');
+      return;
+    }
     const edit = gradeEdits[sub.id];
     const numScore = Number(edit?.score);
     if (Number.isNaN(numScore) || numScore < 0 || numScore > maxPts) {
@@ -1525,6 +1873,40 @@ export const AssignmentsView: React.FC<
         gradedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
+      const asg = assignments.find((a) => a.id === sub.assignmentId);
+      const cls = classes.find((c) => c.id === sub.classId);
+      const pct = (numScore / Math.max(1, maxPts)) * 100;
+      const letter = pct >= 90 ? 'A' : pct >= 80 ? 'B' : pct >= 70 ? 'C' : pct >= 60 ? 'D' : 'E';
+      if (asg && cls) {
+        await recordOfficialGrade(user, {
+          classId: cls.id,
+          schoolId: cls.schoolId || user.schoolId,
+          assessmentId: asg.id,
+          assessmentTitle: asg.title,
+          sourceType: 'ASSIGNMENT',
+          studentId: sub.studentId,
+          studentName: sub.studentName,
+          score: numScore,
+          maxScore: maxPts,
+          letterGrade: letter,
+          remarks: (edit?.feedback || '').trim(),
+        }).catch(() => {});
+
+        const updatedSubs = submissions.map((s) =>
+          s.id === sub.id
+            ? { ...s, score: numScore, feedback: (edit?.feedback || '').trim(), status: 'GRADED' as const, gradedBy: user.uid }
+            : s
+        );
+        await syncClassLeaderboardSnapshot(user, {
+          schoolClass: cls,
+          enrollments,
+          assignments,
+          assessments,
+          submissions: updatedSubs,
+          grades,
+          allUsers,
+        }).catch(() => {});
+      }
       notify(`Graded ${sub.studentName}'s submission (${numScore}/${maxPts}).`, 'success');
     } catch (err) {
       try {
@@ -1537,13 +1919,20 @@ export const AssignmentsView: React.FC<
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
-          Assignments & Submissions
-        </h2>
-        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-          Coursework deadlines sync directly into the School Calendar · Google Drive attachments supported
-        </p>
+      <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <MemphisIllustration
+          scene="study"
+          className="hidden h-16 w-28 shrink-0 sm:block"
+          imgClassName="h-full w-full object-cover"
+        />
+        <div>
+          <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
+            Assignments &amp; Submissions
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+            Coursework deadlines sync directly into the School Calendar · Google Drive attachments supported
+          </p>
+        </div>
       </div>
 
       {isStaff && (
@@ -2058,6 +2447,10 @@ export const AssessmentsAndGradebookView: React.FC<
 
   const handleRecordGrade = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isStaff) {
+      notify('Only Teachers and Administrators can record grades.', 'error');
+      return;
+    }
     const asmt = assessments.find((a) => a.id === gradeAssessmentId);
     const st = students.find((s) => s.uid === gradeStudentId);
     const scoreNum = Number(gradeScore);
@@ -2069,17 +2462,18 @@ export const AssessmentsAndGradebookView: React.FC<
     const letter = pct >= 90 ? 'A' : pct >= 80 ? 'B' : pct >= 70 ? 'C' : pct >= 60 ? 'D' : 'E';
 
     try {
-      await createRecord('grades', {
+      await recordOfficialGrade(user, {
         classId: asmt.classId,
+        schoolId: asmt.schoolId || user.schoolId,
         assessmentId: asmt.id,
         assessmentTitle: asmt.title,
+        sourceType: 'ASSESSMENT',
         studentId: st.uid,
         studentName: st.displayName,
         score: scoreNum,
         maxScore: asmt.maxScore,
         letterGrade: letter,
         remarks: gradeRemarks.trim(),
-        recordedBy: user.uid,
       });
       setGradeScore('');
       setGradeRemarks('');
@@ -2217,9 +2611,17 @@ export const AssessmentsAndGradebookView: React.FC<
   };
 
   const handleSyncFormResponseToGradebook = (resp: GoogleFormResponseItem) => {
+    if (!isStaff) {
+      notify('Only Teachers and Administrators can record grades.', 'error');
+      return;
+    }
     const score = Number(resp.totalScore ?? 0);
     const maxPts = Math.max(10, score);
     const targetCls = classes[0];
+    if (!targetCls) {
+      notify('Create or select a class before syncing Google Form grades.', 'error');
+      return;
+    }
     askConfirm({
       title: 'Record Google Form Score in Gradebook',
       description: `Save score ${score}/${maxPts} for "${resp.respondentEmail}" (${activeForm?.title || 'Google Form'}) into EduPulse Gradebook?`,
@@ -2231,17 +2633,20 @@ export const AssessmentsAndGradebookView: React.FC<
           );
           const pct = (score / maxPts) * 100;
           const letter = pct >= 90 ? 'A' : pct >= 80 ? 'B' : pct >= 70 ? 'C' : pct >= 60 ? 'D' : 'E';
-          await createRecord('grades', {
-            classId: targetCls?.id || 'cls_general',
-            assessmentId: activeForm?.formId || 'google_form',
+          const safeFormId = (activeForm?.formId || 'google_form').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeStudentId = (matchedStudent?.uid || resp.responseId || 'respondent').replace(/[^a-zA-Z0-9_-]/g, '_');
+          await recordOfficialGrade(user, {
+            classId: targetCls.id,
+            schoolId: targetCls.schoolId || user.schoolId,
+            assessmentId: safeFormId,
             assessmentTitle: activeForm?.title || 'Google Form Quiz',
-            studentId: matchedStudent?.uid || resp.responseId,
+            sourceType: 'GOOGLE_FORM',
+            studentId: safeStudentId,
             studentName: matchedStudent?.displayName || resp.respondentEmail || 'Respondent',
             score,
             maxScore: maxPts,
             letterGrade: letter,
             remarks: 'Synced from Google Forms',
-            recordedBy: user.uid,
           });
           notify('Synced Google Form response to Gradebook!', 'success');
         } catch (err: unknown) {

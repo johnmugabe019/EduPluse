@@ -45,7 +45,7 @@ service cloud.firestore {
         && val.size() <= maxLen
         && (
           val == ''
-          || val.matches('^(https?://|/|data:(image/(png|jpeg|jpg|webp|gif)|application/pdf|text/(plain|csv|markdown)|application/json|application/msword|application/vnd\\.).+).+$')
+          || val.matches('^(https?://|/|data:(image/(png|jpeg|jpg|webp|gif)|video/(mp4|webm|ogg)|application/pdf|text/(plain|csv|markdown)|application/json|application/msword|application/vnd\\.).+).+$')
         );
     }
 
@@ -118,6 +118,35 @@ service cloud.firestore {
         );
     }
 
+    function tokenEmailDomain() {
+      return request.auth.token.email.lower().split('@')[1];
+    }
+
+    function currentOrgDomain() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && ('orgDomain' in userDoc())
+        && userDoc().orgDomain is string
+        && userDoc().orgDomain.size() > 0
+        ? userDoc().orgDomain.lower()
+        : tokenEmailDomain();
+    }
+
+    function canReadDomainScopedResource(data) {
+      return isAdmin()
+        || ('teacherId' in data && data.teacherId == request.auth.uid)
+        || ('invitedStudentIds' in data && request.auth.uid in data.invitedStudentIds)
+        || ('visibilityScope' in data && data.visibilityScope == 'PUBLIC')
+        || ('allowedDomains' in data && (currentOrgDomain() in data.allowedDomains || tokenEmailDomain() in data.allowedDomains))
+        || ('orgDomain' in data && data.orgDomain is string && data.orgDomain != '' && (data.orgDomain.lower() == currentOrgDomain() || data.orgDomain.lower() == tokenEmailDomain()))
+        || (!('orgDomain' in data) && !('allowedDomains' in data) && isActiveUser() && (
+          isStaff()
+          || !('schoolId' in data)
+          || !('schoolId' in userDoc())
+          || userDoc().schoolId == ''
+          || data.schoolId == userDoc().schoolId
+        ));
+    }
+
     // -------------------------------------------------------------------------
     // Entity Validation Helpers (Pillar 2: Blueprint Validation)
     // -------------------------------------------------------------------------
@@ -131,6 +160,7 @@ service cloud.firestore {
           'schoolId', 'schoolName', 'classId', 'className', 'department', 'studentNumber',
           'notifPrefs', 'trustedDomainMatched', 'autoDetectedSchoolName', 'externalOrgVerified',
           'schoolAccountVerified', 'linkedSchoolEmail', 'homeAccountMode',
+          'gradeLevel', 'transcriptLocked',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -162,6 +192,8 @@ service cloud.firestore {
         && (!('schoolAccountVerified' in data) || data.schoolAccountVerified is bool)
         && (!('linkedSchoolEmail' in data) || isOptionalStr(data.linkedSchoolEmail, 200))
         && (!('homeAccountMode' in data) || data.homeAccountMode is bool)
+        && (!('gradeLevel' in data) || isOptionalStr(data.gradeLevel, 40))
+        && (!('transcriptLocked' in data) || data.transcriptLocked is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -176,7 +208,8 @@ service cloud.firestore {
           'alwaysActiveOnSignIn', 'defaultRoleOnJoin', 'allowWorkspaceSync', 'allowRestrictedScopes', 'allowAiStudio',
           'verifiedDomains', 'trustedDomains', 'trustedSyncEnabled', 'autoTrustVerified',
           'ownershipCategory', 'latitude', 'longitude', 'autoDetected',
-          'logoUrl', 'createdBy', 'createdAt', 'updatedAt'
+          'microsoftEnabled', 'microsoftTenantId', 'microsoftMultiTenant', 'microsoftAllowedDomains',
+          'brandAccentColor', 'logoUrl', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && isNonEmptyStr(data.name, 120)
         && isNonEmptyStr(data.code, 24)
@@ -208,6 +241,11 @@ service cloud.firestore {
         && (!('latitude' in data) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
         && (!('longitude' in data) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
         && (!('autoDetected' in data) || data.autoDetected is bool)
+        && (!('microsoftEnabled' in data) || data.microsoftEnabled is bool)
+        && (!('microsoftTenantId' in data) || isOptionalStr(data.microsoftTenantId, 120))
+        && (!('microsoftMultiTenant' in data) || data.microsoftMultiTenant is bool)
+        && (!('microsoftAllowedDomains' in data) || (data.microsoftAllowedDomains is list && data.microsoftAllowedDomains.size() <= 20 && (data.microsoftAllowedDomains.size() == 0 || data.microsoftAllowedDomains[0] is string)))
+        && (!('brandAccentColor' in data) || isOptionalStr(data.brandAccentColor, 24))
         && (!('logoUrl' in data) || (isOptionalStr(data.logoUrl, 24000) && (data.logoUrl == '' || data.logoUrl.matches('^(https?://|/|data:image/).+$'))))
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
@@ -417,7 +455,9 @@ service cloud.firestore {
     function isValidSchoolClass(data) {
       return data.keys().hasAll(['name', 'gradeLevel', 'subjectId', 'teacherId', 'teacherName', 'status', 'createdBy', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
-          'name', 'gradeLevel', 'schoolId', 'schoolName', 'subjectId', 'subjectName',
+          'name', 'gradeLevel', 'schoolId', 'schoolName',
+          'orgDomain', 'allowedDomains', 'visibilityScope', 'inviteCodePreview', 'invitedStudentIds',
+          'subjectId', 'subjectName',
           'teacherId', 'teacherName', 'room', 'schedule',
           'classroomCourseId', 'externalSource', 'syncedAt', 'syncedStudentsCount',
           'status', 'createdBy', 'createdAt', 'updatedAt'
@@ -426,6 +466,11 @@ service cloud.firestore {
         && isNonEmptyStr(data.gradeLevel, 40)
         && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
         && (!('schoolName' in data) || isOptionalStr(data.schoolName, 120))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('allowedDomains' in data) || (data.allowedDomains is list && data.allowedDomains.size() <= 20 && (data.allowedDomains.size() == 0 || data.allowedDomains[0] is string)))
+        && (!('visibilityScope' in data) || data.visibilityScope in ['DOMAIN_ONLY', 'DOMAIN_AND_JOIN_CODE', 'PUBLIC'])
+        && (!('inviteCodePreview' in data) || isOptionalStr(data.inviteCodePreview, 24))
+        && (!('invitedStudentIds' in data) || (data.invitedStudentIds is list && data.invitedStudentIds.size() <= 1000 && (data.invitedStudentIds.size() == 0 || data.invitedStudentIds[0] is string)))
         && isValidId(data.subjectId)
         && (!('subjectName' in data) || isOptionalStr(data.subjectName, 100))
         && isValidId(data.teacherId)
@@ -442,11 +487,40 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidClassJoinCode(data) {
+      return data.keys().hasAll(['classId', 'className', 'teacherId', 'teacherName', 'codePreview', 'active', 'usesCount', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'classId', 'className', 'schoolId', 'schoolName', 'orgDomain',
+          'teacherId', 'teacherName', 'codePreview', 'active', 'usesCount',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.classId)
+        && isNonEmptyStr(data.className, 100)
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('schoolName' in data) || isOptionalStr(data.schoolName, 120))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && isValidId(data.teacherId)
+        && isNonEmptyStr(data.teacherName, 120)
+        && isNonEmptyStr(data.codePreview, 24)
+        && data.active is bool
+        && data.usesCount is number && data.usesCount >= 0 && data.usesCount <= 1000000
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidEnrollment(data) {
       return data.keys().hasAll(['classId', 'studentId', 'studentName', 'status', 'enrolledBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['classId', 'className', 'studentId', 'studentName', 'studentEmail', 'classroomUserId', 'externalSource', 'status', 'enrolledBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'classId', 'className', 'schoolId', 'orgDomain', 'inviteCodeHash',
+          'studentId', 'studentName', 'studentEmail', 'classroomUserId',
+          'externalSource', 'status', 'enrolledBy', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.classId)
         && (!('className' in data) || isOptionalStr(data.className, 100))
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('inviteCodeHash' in data) || isValidSha256Hex(data.inviteCodeHash))
         && isValidId(data.studentId)
         && isNonEmptyStr(data.studentName, 120)
         && (!('studentEmail' in data) || isOptionalStr(data.studentEmail, 200))
@@ -517,12 +591,51 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidGradebook(data) {
+      return data.keys().hasAll(['title', 'classId', 'className', 'orgDomain', 'allowedDomains', 'teacherId', 'createdBy', 'createdByName', 'createdByRole', 'workColumns', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'title', 'description', 'termLabel', 'classId', 'className',
+          'schoolId', 'schoolName', 'orgDomain', 'allowedDomains', 'invitedStudentIds',
+          'teacherId', 'createdBy', 'createdByName', 'createdByRole', 'workColumns',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyStr(data.title, 140)
+        && (!('description' in data) || isOptionalStr(data.description, 600))
+        && (!('termLabel' in data) || isOptionalStr(data.termLabel, 60))
+        && isValidId(data.classId)
+        && isNonEmptyStr(data.className, 100)
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('schoolName' in data) || isOptionalStr(data.schoolName, 120))
+        && isNonEmptyStr(data.orgDomain, 120)
+        && (data.allowedDomains is list && data.allowedDomains.size() <= 20 && (data.allowedDomains.size() == 0 || data.allowedDomains[0] is string))
+        && (!('invitedStudentIds' in data) || (data.invitedStudentIds is list && data.invitedStudentIds.size() <= 1000 && (data.invitedStudentIds.size() == 0 || data.invitedStudentIds[0] is string)))
+        && isValidId(data.teacherId)
+        && isValidId(data.createdBy)
+        && isNonEmptyStr(data.createdByName, 120)
+        && data.createdByRole in ['TEACHER', 'ADMINISTRATOR']
+        && (data.workColumns is list && data.workColumns.size() <= 80 && (data.workColumns.size() == 0 || data.workColumns[0] is map))
+        && data.status in ['ACTIVE', 'ARCHIVED']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidGrade(data) {
       return data.keys().hasAll(['classId', 'assessmentId', 'studentId', 'studentName', 'score', 'maxScore', 'recordedBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['classId', 'assessmentId', 'assessmentTitle', 'studentId', 'studentName', 'score', 'maxScore', 'letterGrade', 'remarks', 'recordedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'classId', 'schoolId', 'orgDomain', 'gradebookId', 'gradebookName', 'workColumnId',
+          'assessmentId', 'assessmentTitle', 'sourceType',
+          'studentId', 'studentName', 'score', 'maxScore', 'letterGrade', 'remarks',
+          'recordedBy', 'recordedByName', 'recordedByRole', 'createdAt', 'updatedAt'
+        ])
         && isValidId(data.classId)
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('gradebookId' in data) || isValidId(data.gradebookId))
+        && (!('gradebookName' in data) || isOptionalStr(data.gradebookName, 140))
+        && (!('workColumnId' in data) || isValidId(data.workColumnId))
         && isValidId(data.assessmentId)
         && (!('assessmentTitle' in data) || isOptionalStr(data.assessmentTitle, 160))
+        && (!('sourceType' in data) || data.sourceType in ['ASSESSMENT', 'ASSIGNMENT', 'GOOGLE_FORM', 'GRADEBOOK'])
         && isValidId(data.studentId)
         && isNonEmptyStr(data.studentName, 120)
         && data.score is number && data.score >= 0 && data.score <= data.maxScore
@@ -530,30 +643,120 @@ service cloud.firestore {
         && (!('letterGrade' in data) || isOptionalStr(data.letterGrade, 10))
         && (!('remarks' in data) || isOptionalStr(data.remarks, 600))
         && isValidId(data.recordedBy)
+        && (!('recordedByName' in data) || isOptionalStr(data.recordedByName, 120))
+        && (!('recordedByRole' in data) || data.recordedByRole in ['TEACHER', 'ADMINISTRATOR'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClassLeaderboardEntry(data) {
+      return data.keys().hasAll([
+          'classId', 'studentId', 'studentName', 'gradeAveragePct', 'gradedCount',
+          'pendingMarksCount', 'assignmentCompletionPct', 'completedAssignmentsCount',
+          'totalAssignmentsCount', 'compositeScore', 'classRank', 'updatedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'classId', 'className', 'schoolId', 'orgDomain', 'allowedDomains', 'invitedStudentIds',
+          'studentId', 'studentName',
+          'gradeAveragePct', 'gradedCount', 'pendingMarksCount',
+          'assignmentCompletionPct', 'completedAssignmentsCount',
+          'totalAssignmentsCount', 'compositeScore', 'classRank', 'updatedBy',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.classId)
+        && (!('className' in data) || isOptionalStr(data.className, 120))
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('allowedDomains' in data) || (data.allowedDomains is list && data.allowedDomains.size() <= 20 && (data.allowedDomains.size() == 0 || data.allowedDomains[0] is string)))
+        && (!('invitedStudentIds' in data) || (data.invitedStudentIds is list && data.invitedStudentIds.size() <= 1000 && (data.invitedStudentIds.size() == 0 || data.invitedStudentIds[0] is string)))
+        && isValidId(data.studentId)
+        && isNonEmptyStr(data.studentName, 120)
+        && data.gradeAveragePct is number && data.gradeAveragePct >= 0 && data.gradeAveragePct <= 100
+        && data.gradedCount is number && data.gradedCount >= 0 && data.gradedCount <= 10000
+        && data.pendingMarksCount is number && data.pendingMarksCount >= 0 && data.pendingMarksCount <= 10000
+        && data.assignmentCompletionPct is number && data.assignmentCompletionPct >= 0 && data.assignmentCompletionPct <= 100
+        && data.completedAssignmentsCount is number && data.completedAssignmentsCount >= 0 && data.completedAssignmentsCount <= 10000
+        && data.totalAssignmentsCount is number && data.totalAssignmentsCount >= 0 && data.totalAssignmentsCount <= 10000
+        && data.compositeScore is number && data.compositeScore >= 0 && data.compositeScore <= 100
+        && data.classRank is number && data.classRank >= 1 && data.classRank <= 10000
+        && isValidId(data.updatedBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAttendanceSession(data) {
-      return data.keys().hasAll(['classId', 'className', 'teacherId', 'sessionDate', 'qrToken', 'expiresAt', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['classId', 'className', 'teacherId', 'sessionDate', 'qrToken', 'expiresAt', 'status', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['classId', 'className', 'teacherId', 'sessionDate', 'expiresAt', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'classId', 'className', 'teacherId', 'sessionDate', 'qrToken', 'tokenHash',
+          'expiresAt', 'expiresAtTs', 'status', 'orgDomain', 'allowedDomains', 'invitedStudentIds',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.classId)
         && isNonEmptyStr(data.className, 100)
         && isValidId(data.teacherId)
         && isNonEmptyStr(data.sessionDate, 20)
-        && isNonEmptyStr(data.qrToken, 64)
+        && (!('qrToken' in data) || isOptionalStr(data.qrToken, 64))
+        && (!('tokenHash' in data) || isValidSha256Hex(data.tokenHash))
         && isNonEmptyStr(data.expiresAt, 40)
+        && (!('expiresAtTs' in data) || data.expiresAtTs is timestamp)
         && data.status in ['OPEN', 'CLOSED']
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('allowedDomains' in data) || (data.allowedDomains is list && data.allowedDomains.size() <= 20 && (data.allowedDomains.size() == 0 || data.allowedDomains[0] is string)))
+        && (!('invitedStudentIds' in data) || (data.invitedStudentIds is list && data.invitedStudentIds.size() <= 1000 && (data.invitedStudentIds.size() == 0 || data.invitedStudentIds[0] is string)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceSessionSecret(data) {
+      return data.keys().hasAll(['sessionId', 'classId', 'teacherId', 'qrToken', 'tokenHash', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sessionId', 'classId', 'teacherId', 'qrToken', 'tokenHash', 'createdAt', 'updatedAt'])
+        && isValidId(data.sessionId)
+        && isValidId(data.classId)
+        && isValidId(data.teacherId)
+        && isNonEmptyStr(data.qrToken, 64)
+        && isValidSha256Hex(data.tokenHash)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceCodeTicket(data) {
+      return data.keys().hasAll(['sessionId', 'classId', 'className', 'teacherId', 'sessionDate', 'expiresAt', 'expiresAtTs', 'status', 'active', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'sessionId', 'classId', 'className', 'teacherId', 'sessionDate', 'expiresAt', 'expiresAtTs',
+          'status', 'active', 'orgDomain', 'allowedDomains', 'invitedStudentIds', 'createdBy',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sessionId)
+        && isValidId(data.classId)
+        && isNonEmptyStr(data.className, 100)
+        && isValidId(data.teacherId)
+        && isNonEmptyStr(data.sessionDate, 20)
+        && isNonEmptyStr(data.expiresAt, 40)
+        && data.expiresAtTs is timestamp
+        && data.status in ['OPEN', 'CLOSED']
+        && data.active is bool
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('allowedDomains' in data) || (data.allowedDomains is list && data.allowedDomains.size() <= 20 && (data.allowedDomains.size() == 0 || data.allowedDomains[0] is string)))
+        && (!('invitedStudentIds' in data) || (data.invitedStudentIds is list && data.invitedStudentIds.size() <= 1000 && (data.invitedStudentIds.size() == 0 || data.invitedStudentIds[0] is string)))
+        && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAttendanceRecord(data) {
       return data.keys().hasAll(['sessionId', 'classId', 'studentId', 'studentName', 'status', 'method', 'markedBy', 'sessionDate', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['sessionId', 'classId', 'className', 'studentId', 'studentName', 'status', 'method', 'markedBy', 'sessionDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'sessionId', 'classId', 'className', 'schoolId', 'orgDomain', 'submittedTokenHash',
+          'studentId', 'studentName', 'status', 'method', 'markedBy', 'sessionDate',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.sessionId)
         && isValidId(data.classId)
         && (!('className' in data) || isOptionalStr(data.className, 100))
+        && (!('schoolId' in data) || isOptionalStr(data.schoolId, 128))
+        && (!('orgDomain' in data) || isOptionalStr(data.orgDomain, 120))
+        && (!('submittedTokenHash' in data) || isValidSha256Hex(data.submittedTokenHash))
         && isValidId(data.studentId)
         && isNonEmptyStr(data.studentName, 120)
         && data.status in ['PRESENT', 'LATE', 'ABSENT', 'EXCUSED']
@@ -821,7 +1024,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'title', 'notes', 'targetDate', 'triggerAtIso', 'leadMinutes',
           'linkedItemType', 'linkedItemId', 'channelInApp', 'channelBrowser',
-          'soundEnabled', 'recurrence', 'status', 'triggeredAt', 'createdAt', 'updatedAt'
+          'soundEnabled', 'ringtone', 'volumePct', 'repeatUntilDismissed',
+          'recurrence', 'status', 'triggeredAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && isNonEmptyStr(data.title, 140)
@@ -834,6 +1038,9 @@ service cloud.firestore {
         && data.channelInApp is bool
         && data.channelBrowser is bool
         && data.soundEnabled is bool
+        && (!('ringtone' in data) || data.ringtone in ['brass_school_bell', 'campus_carillon', 'crystal_chime', 'digital_exam_alert', 'warm_marimba', 'dual_hallway_bell', 'urgent_exam_siren', 'gentle_harp', 'broadcast_ping', 'zen_temple_bowl'])
+        && (!('volumePct' in data) || (data.volumePct is number && data.volumePct >= 0 && data.volumePct <= 200))
+        && (!('repeatUntilDismissed' in data) || data.repeatUntilDismissed is bool)
         && data.recurrence in ['NONE', 'DAILY', 'WEEKLY']
         && data.status in ['SCHEDULED', 'TRIGGERED', 'SNOOZED', 'DISMISSED']
         && (!('triggeredAt' in data) || isOptionalStr(data.triggeredAt, 40))
@@ -946,7 +1153,7 @@ service cloud.firestore {
         && isValidId(data.classId)
         && (!('className' in data) || isOptionalStr(data.className, 100))
         && isNonEmptyStr(data.title, 160)
-        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'ARCHIVE', 'LINK']
+        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'VIDEO', 'ARCHIVE', 'LINK']
         && (!('mimeType' in data) || isOptionalStr(data.mimeType, 140))
         && (!('url' in data) || isSafeAttachmentUrl(data.url, 260000))
         && (!('driveFileId' in data) || isOptionalStr(data.driveFileId, 160))
@@ -983,7 +1190,7 @@ service cloud.firestore {
         && isNonEmptyStr(data.text, 2000)
         && (!('attachmentResourceId' in data) || isOptionalStr(data.attachmentResourceId, 128))
         && (!('attachmentTitle' in data) || isOptionalStr(data.attachmentTitle, 160))
-        && (!('attachmentFileType' in data) || data.attachmentFileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'ARCHIVE', 'LINK'])
+        && (!('attachmentFileType' in data) || data.attachmentFileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'VIDEO', 'ARCHIVE', 'LINK'])
         && (!('attachmentUrl' in data) || isSafeAttachmentUrl(data.attachmentUrl, 260000))
         && data.createdAt is timestamp;
     }
@@ -1119,7 +1326,7 @@ service cloud.firestore {
         && (!('linkedFolderId' in data) || isOptionalStr(data.linkedFolderId, 128))
         && (!('linkedResourceId' in data) || isOptionalStr(data.linkedResourceId, 128))
         && isNonEmptyStr(data.title, 160)
-        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'ARCHIVE', 'LINK']
+        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'VIDEO', 'ARCHIVE', 'LINK']
         && (!('mimeType' in data) || isOptionalStr(data.mimeType, 140))
         && (!('url' in data) || isSafeAttachmentUrl(data.url, 260000))
         && (!('driveFileId' in data) || isOptionalStr(data.driveFileId, 160))
@@ -1152,7 +1359,7 @@ service cloud.firestore {
         && isNonEmptyStr(data.sourceNetworkName, 140)
         && isValidId(data.sourceItemId)
         && isNonEmptyStr(data.title, 160)
-        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'ARCHIVE', 'LINK']
+        && data.fileType in ['PDF', 'DOC', 'CSV', 'SLIDE', 'HTML', 'CODE', 'IMAGE', 'VIDEO', 'ARCHIVE', 'LINK']
         && (!('mimeType' in data) || isOptionalStr(data.mimeType, 140))
         && (!('url' in data) || isSafeAttachmentUrl(data.url, 260000))
         && (!('localBlobKey' in data) || isOptionalStr(data.localBlobKey, 160))
@@ -1199,7 +1406,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'title', 'content', 'category', 'pinned', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'uid', 'title', 'content', 'category', 'pinned',
-          'subjectTag', 'aiSummary', 'flashcardsJson',
+          'subjectTag', 'aiSummary', 'flashcardsJson', 'mediaJson', 'diagramsJson',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -1210,6 +1417,8 @@ service cloud.firestore {
         && (!('subjectTag' in data) || isOptionalStr(data.subjectTag, 60))
         && (!('aiSummary' in data) || isOptionalStr(data.aiSummary, 2000))
         && (!('flashcardsJson' in data) || isOptionalStr(data.flashcardsJson, 8000))
+        && (!('mediaJson' in data) || isOptionalStr(data.mediaJson, 180000))
+        && (!('diagramsJson' in data) || isOptionalStr(data.diagramsJson, 60000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1258,6 +1467,69 @@ service cloud.firestore {
         && data.priority in ['LOW', 'MEDIUM', 'HIGH']
         && data.completed is bool
         && (!('sourceNoteId' in data) || isOptionalStr(data.sourceNoteId, 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGraderPromotion(data) {
+      return data.keys().hasAll([
+          'schoolId', 'studentId', 'studentName', 'fromGrade', 'toGrade', 'termName',
+          'gpaAverage', 'avgPercent', 'decisionStatus', 'proposedBy', 'proposedByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'schoolId', 'schoolName', 'studentId', 'studentName', 'fromGrade', 'toGrade', 'termName',
+          'gpaAverage', 'avgPercent', 'decisionStatus', 'proposedBy', 'proposedByName',
+          'approvedBy', 'approvedByName', 'remarks', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.schoolId)
+        && (!('schoolName' in data) || isOptionalStr(data.schoolName, 120))
+        && isValidId(data.studentId)
+        && isNonEmptyStr(data.studentName, 120)
+        && isOptionalStr(data.fromGrade, 40)
+        && isOptionalStr(data.toGrade, 40)
+        && isOptionalStr(data.termName, 60)
+        && data.gpaAverage is number && data.gpaAverage >= 0 && data.gpaAverage <= 4.5
+        && data.avgPercent is number && data.avgPercent >= 0 && data.avgPercent <= 100
+        && data.decisionStatus in ['PROPOSED', 'APPROVED', 'HELD', 'REJECTED']
+        && isValidId(data.proposedBy)
+        && isNonEmptyStr(data.proposedByName, 120)
+        && (!('approvedBy' in data) || isValidId(data.approvedBy))
+        && (!('approvedByName' in data) || isOptionalStr(data.approvedByName, 120))
+        && (!('remarks' in data) || isOptionalStr(data.remarks, 600))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTranscriptRecord(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'studentId', 'studentName', 'gradeLevel', 'termName',
+          'academicYear', 'gpa', 'avgPercent', 'totalCredits', 'courseBreakdownJson',
+          'verificationDigest', 'locked', 'publishedBy', 'publishedByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'schoolId', 'schoolName', 'studentId', 'studentName', 'gradeLevel', 'termName',
+          'academicYear', 'gpa', 'avgPercent', 'totalCredits', 'courseBreakdownJson',
+          'verificationDigest', 'locked', 'publishedBy', 'publishedByName', 'publishedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.schoolId)
+        && isNonEmptyStr(data.schoolName, 120)
+        && isValidId(data.studentId)
+        && isNonEmptyStr(data.studentName, 120)
+        && isOptionalStr(data.gradeLevel, 40)
+        && isOptionalStr(data.termName, 60)
+        && isOptionalStr(data.academicYear, 40)
+        && data.gpa is number && data.gpa >= 0 && data.gpa <= 4.5
+        && data.avgPercent is number && data.avgPercent >= 0 && data.avgPercent <= 100
+        && data.totalCredits is number && data.totalCredits >= 0 && data.totalCredits <= 500
+        && isNonEmptyStr(data.courseBreakdownJson, 20000)
+        && isValidSha256Hex(data.verificationDigest)
+        && data.locked is bool
+        && isValidId(data.publishedBy)
+        && isNonEmptyStr(data.publishedByName, 120)
+        && (!('publishedAt' in data) || isOptionalStr(data.publishedAt, 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1582,17 +1854,104 @@ service cloud.firestore {
     }
 
     match /classes/{classId} {
-      allow get: if isValidId(classId) && isActiveUser();
-      allow list: if isSignedIn() && (isStaff() || resource.data.status in ['ACTIVE', 'ARCHIVED']);
-      allow create: if isValidId(classId) && isStaff() && isValidSchoolClass(incoming()) && exists(/databases/$(database)/documents/subjects/$(incoming().subjectId)) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(classId) && isValidSchoolClass(incoming()) && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isAdmin() || (isTeacher() && existing().teacherId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['room', 'schedule', 'status', 'syncedAt', 'syncedStudentsCount', 'updatedAt'])));
+      allow get: if isValidId(classId)
+        && isActiveUser()
+        && (
+          canReadDomainScopedResource(existing())
+          || exists(/databases/$(database)/documents/enrollments/$(classId + '_' + request.auth.uid))
+        );
+      allow list: if isSignedIn() && canReadDomainScopedResource(resource.data);
+      allow create: if isValidId(classId)
+        && isStaff()
+        && isValidSchoolClass(incoming())
+        && exists(/databases/$(database)/documents/subjects/$(incoming().subjectId))
+        && (isAdmin() || !('orgDomain' in incoming()) || incoming().orgDomain == '' || incoming().orgDomain.lower() == currentOrgDomain() || incoming().orgDomain.lower() == tokenEmailDomain())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(classId)
+        && isValidSchoolClass(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isTeacher()
+            && existing().teacherId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'room', 'schedule', 'status', 'syncedAt', 'syncedStudentsCount',
+              'allowedDomains', 'visibilityScope', 'inviteCodePreview', 'invitedStudentIds', 'updatedAt'
+            ])
+          )
+          || (
+            isActiveUser()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['invitedStudentIds', 'updatedAt'])
+            && exists(/databases/$(database)/documents/enrollments/$(classId + '_' + request.auth.uid))
+            && ('invitedStudentIds' in incoming())
+            && request.auth.uid in incoming().invitedStudentIds
+            && (!('invitedStudentIds' in existing()) || (
+              incoming().invitedStudentIds.hasAll(existing().invitedStudentIds)
+              && incoming().invitedStudentIds.size() <= existing().invitedStudentIds.size() + 1
+            ))
+          )
+        );
       allow delete: if isValidId(classId) && isAdmin();
+    }
+
+    match /classJoinCodes/{codeHash} {
+      allow get: if isValidSha256Hex(codeHash) && isActiveUser();
+      allow list: if false;
+      allow create: if isValidSha256Hex(codeHash)
+        && isStaff()
+        && isValidClassJoinCode(incoming())
+        && exists(/databases/$(database)/documents/classes/$(incoming().classId))
+        && (isAdmin() || !('orgDomain' in incoming()) || incoming().orgDomain == '' || incoming().orgDomain.lower() == currentOrgDomain() || incoming().orgDomain.lower() == tokenEmailDomain())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidSha256Hex(codeHash)
+        && isValidClassJoinCode(incoming())
+        && incoming().classId == existing().classId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (isTeacher() && existing().teacherId == request.auth.uid)
+          || (
+            isActiveUser()
+            && existing().active == true
+            && incoming().usesCount == existing().usesCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['usesCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidSha256Hex(codeHash) && (isAdmin() || (isTeacher() && existing().teacherId == request.auth.uid));
     }
 
     match /enrollments/{enrollmentId} {
       allow get: if isValidId(enrollmentId) && (isStaff() || existing().studentId == request.auth.uid);
       allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isStaff());
-      allow create: if isValidId(enrollmentId) && isStaff() && isValidEnrollment(incoming()) && exists(/databases/$(database)/documents/classes/$(incoming().classId)) && incoming().enrolledBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow create: if isValidId(enrollmentId)
+        && isValidEnrollment(incoming())
+        && exists(/databases/$(database)/documents/classes/$(incoming().classId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isStaff() && incoming().enrolledBy == request.auth.uid)
+          || (
+            isActiveUser()
+            && enrollmentId == (incoming().classId + '_' + request.auth.uid)
+            && incoming().studentId == request.auth.uid
+            && incoming().enrolledBy == request.auth.uid
+            && incoming().status == 'ACTIVE'
+            && ('inviteCodeHash' in incoming())
+            && isValidSha256Hex(incoming().inviteCodeHash)
+            && exists(/databases/$(database)/documents/classJoinCodes/$(incoming().inviteCodeHash))
+            && get(/databases/$(database)/documents/classJoinCodes/$(incoming().inviteCodeHash)).data.active == true
+            && get(/databases/$(database)/documents/classJoinCodes/$(incoming().inviteCodeHash)).data.classId == incoming().classId
+          )
+        );
       allow update: if isValidId(enrollmentId) && isStaff() && isValidEnrollment(incoming()) && incoming().classId == existing().classId && incoming().studentId == existing().studentId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
       allow delete: if isValidId(enrollmentId) && isAdmin();
     }
@@ -1628,7 +1987,7 @@ service cloud.firestore {
         && (
           isAdmin()
           || (isTeacher() && incoming().gradedBy == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'feedback', 'status', 'gradedBy', 'updatedAt']))
-          || (isOwner(existing().studentId) && existing().status != 'GRADED' && incoming().status == 'RESUBMITTED' && !('score' in incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'driveFileId', 'driveFileName', 'status', 'updatedAt']))
+          || (isOwner(existing().studentId) && existing().status != 'GRADED' && incoming().status == 'RESUBMITTED' && !('score' in incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'driveFileId', 'driveFileName', 'attachmentUrl', 'status', 'updatedAt']))
         );
       allow delete: if isValidId(submissionId) && isAdmin();
     }
@@ -1641,24 +2000,222 @@ service cloud.firestore {
       allow delete: if isValidId(assessmentId) && (isAdmin() || (isTeacher() && existing().teacherId == request.auth.uid && existing().resultsApproved == false));
     }
 
+    match /gradebooks/{gradebookId} {
+      allow get: if isValidId(gradebookId)
+        && isActiveUser()
+        && (
+          canReadDomainScopedResource(existing())
+          || exists(/databases/$(database)/documents/enrollments/$(existing().classId + '_' + request.auth.uid))
+        );
+      allow list: if isSignedIn() && canReadDomainScopedResource(resource.data);
+      allow create: if isValidId(gradebookId)
+        && isStaff()
+        && isValidGradebook(incoming())
+        && exists(/databases/$(database)/documents/classes/$(incoming().classId))
+        && (isAdmin() || incoming().orgDomain.lower() == currentOrgDomain() || incoming().orgDomain.lower() == tokenEmailDomain())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(gradebookId)
+        && isValidGradebook(incoming())
+        && incoming().classId == existing().classId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isStaff()
+            && (
+              existing().teacherId == request.auth.uid
+              || existing().createdBy == request.auth.uid
+              || currentOrgDomain() in existing().allowedDomains
+              || tokenEmailDomain() in existing().allowedDomains
+            )
+          )
+          || (
+            isActiveUser()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['invitedStudentIds', 'updatedAt'])
+            && exists(/databases/$(database)/documents/enrollments/$(existing().classId + '_' + request.auth.uid))
+            && ('invitedStudentIds' in incoming())
+            && request.auth.uid in incoming().invitedStudentIds
+            && (!('invitedStudentIds' in existing()) || (
+              incoming().invitedStudentIds.hasAll(existing().invitedStudentIds)
+              && incoming().invitedStudentIds.size() <= existing().invitedStudentIds.size() + 1
+            ))
+          )
+        );
+      allow delete: if isValidId(gradebookId) && (isAdmin() || (isTeacher() && (existing().teacherId == request.auth.uid || existing().createdBy == request.auth.uid)));
+    }
+
     match /grades/{gradeId} {
-      allow get: if isValidId(gradeId) && (isStaff() || existing().studentId == request.auth.uid);
-      allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.recordedBy == request.auth.uid || isStaff());
-      allow create: if isValidId(gradeId) && isStaff() && isValidGrade(incoming()) && exists(/databases/$(database)/documents/assessments/$(incoming().assessmentId)) && incoming().recordedBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(gradeId) && isStaff() && isValidGrade(incoming()) && incoming().classId == existing().classId && incoming().assessmentId == existing().assessmentId && incoming().studentId == existing().studentId && incoming().createdAt == existing().createdAt && incoming().recordedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow get: if isValidId(gradeId) && (
+        isAdmin()
+        || existing().studentId == request.auth.uid
+        || (
+          isTeacher()
+          && (
+            existing().recordedBy == request.auth.uid
+            || !('orgDomain' in existing())
+            || existing().orgDomain == ''
+            || existing().orgDomain.lower() == currentOrgDomain()
+            || existing().orgDomain.lower() == tokenEmailDomain()
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        resource.data.studentId == request.auth.uid
+        || isAdmin()
+        || (
+          isTeacher()
+          && (
+            resource.data.recordedBy == request.auth.uid
+            || !('orgDomain' in resource.data)
+            || resource.data.orgDomain == ''
+            || resource.data.orgDomain.lower() == currentOrgDomain()
+            || resource.data.orgDomain.lower() == tokenEmailDomain()
+          )
+        )
+      );
+      allow create: if isValidId(gradeId)
+        && isStaff()
+        && isValidGrade(incoming())
+        && (
+          isAdmin()
+          || !('orgDomain' in incoming())
+          || incoming().orgDomain == ''
+          || incoming().orgDomain.lower() == currentOrgDomain()
+          || incoming().orgDomain.lower() == tokenEmailDomain()
+        )
+        && (
+          (!('sourceType' in incoming()) && exists(/databases/$(database)/documents/assessments/$(incoming().assessmentId)))
+          || (incoming().sourceType == 'ASSESSMENT' && exists(/databases/$(database)/documents/assessments/$(incoming().assessmentId)))
+          || (incoming().sourceType == 'ASSIGNMENT' && exists(/databases/$(database)/documents/assignments/$(incoming().assessmentId)))
+          || (incoming().sourceType == 'GOOGLE_FORM' && isValidId(incoming().assessmentId))
+          || (incoming().sourceType == 'GRADEBOOK' && ('gradebookId' in incoming()) && exists(/databases/$(database)/documents/gradebooks/$(incoming().gradebookId)))
+        )
+        && incoming().recordedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(gradeId)
+        && isStaff()
+        && isValidGrade(incoming())
+        && (
+          isAdmin()
+          || existing().recordedBy == request.auth.uid
+          || !('orgDomain' in existing())
+          || existing().orgDomain == ''
+          || existing().orgDomain.lower() == currentOrgDomain()
+          || existing().orgDomain.lower() == tokenEmailDomain()
+        )
+        && incoming().classId == existing().classId
+        && incoming().assessmentId == existing().assessmentId
+        && incoming().studentId == existing().studentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().recordedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
       allow delete: if isValidId(gradeId) && isAdmin();
     }
 
+    match /classLeaderboardEntries/{entryId} {
+      allow get: if isValidId(entryId)
+        && isActiveUser()
+        && (
+          canReadDomainScopedResource(existing())
+          || existing().studentId == request.auth.uid
+          || exists(/databases/$(database)/documents/enrollments/$(existing().classId + '_' + request.auth.uid))
+        );
+      allow list: if isSignedIn() && (
+        canReadDomainScopedResource(resource.data)
+        || resource.data.studentId == request.auth.uid
+      );
+      allow create: if isValidId(entryId)
+        && isStaff()
+        && isValidClassLeaderboardEntry(incoming())
+        && exists(/databases/$(database)/documents/classes/$(incoming().classId))
+        && entryId == (incoming().classId + '_' + incoming().studentId)
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(entryId)
+        && isStaff()
+        && isValidClassLeaderboardEntry(incoming())
+        && incoming().classId == existing().classId
+        && incoming().studentId == existing().studentId
+        && incoming().createdAt == existing().createdAt
+        && entryId == (incoming().classId + '_' + incoming().studentId)
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
     match /attendanceSessions/{sessionId} {
-      allow get: if isValidId(sessionId) && isActiveUser();
-      allow list: if isSignedIn() && (isStaff() || resource.data.status in ['OPEN', 'CLOSED']);
-      allow create: if isValidId(sessionId) && isStaff() && isValidAttendanceSession(incoming()) && exists(/databases/$(database)/documents/classes/$(incoming().classId)) && (isAdmin() || incoming().teacherId == request.auth.uid) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow get: if isValidId(sessionId)
+        && isActiveUser()
+        && (
+          isStaff()
+          || canReadDomainScopedResource(existing())
+          || exists(/databases/$(database)/documents/enrollments/$(existing().classId + '_' + request.auth.uid))
+        );
+      allow list: if isSignedIn() && (
+        isStaff()
+        || (resource.data.status in ['OPEN', 'CLOSED'] && canReadDomainScopedResource(resource.data))
+      );
+      allow create: if isValidId(sessionId) && isStaff() && isValidAttendanceSession(incoming()) && exists(/databases/$(database)/documents/classes/$(incoming().classId)) && !('qrToken' in incoming()) && (isAdmin() || incoming().teacherId == request.auth.uid) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isValidId(sessionId) && isStaff() && isValidAttendanceSession(incoming()) && incoming().classId == existing().classId && incoming().teacherId == existing().teacherId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isAdmin() || existing().teacherId == request.auth.uid);
       allow delete: if isValidId(sessionId) && isAdmin();
     }
 
+    match /attendanceSessionSecrets/{sessionId} {
+      allow get, list: if isStaff();
+      allow create: if isValidId(sessionId)
+        && isStaff()
+        && isValidAttendanceSessionSecret(incoming())
+        && incoming().sessionId == sessionId
+        && (isAdmin() || incoming().teacherId == request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId)
+        && isStaff()
+        && isValidAttendanceSessionSecret(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().classId == existing().classId
+        && incoming().teacherId == existing().teacherId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || existing().teacherId == request.auth.uid);
+      allow delete: if isValidId(sessionId) && isAdmin();
+    }
+
+    match /attendanceCodeTickets/{codeHash} {
+      allow get: if isValidSha256Hex(codeHash) && isActiveUser();
+      allow list: if false;
+      allow create: if isValidSha256Hex(codeHash)
+        && isStaff()
+        && isValidAttendanceCodeTicket(incoming())
+        && (isAdmin() || incoming().teacherId == request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidSha256Hex(codeHash)
+        && isStaff()
+        && isValidAttendanceCodeTicket(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().classId == existing().classId
+        && incoming().teacherId == existing().teacherId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isAdmin() || existing().teacherId == request.auth.uid);
+      allow delete: if isValidSha256Hex(codeHash) && isAdmin();
+    }
+
     match /attendanceRecords/{recordId} {
-      allow get: if isValidId(recordId) && (isStaff() || existing().studentId == request.auth.uid);
+      allow get: if isValidId(recordId) && (
+        isStaff()
+        || (isSignedIn() && (
+          (resource == null && recordId.matches('^.+_' + request.auth.uid + '$'))
+          || (resource != null && existing().studentId == request.auth.uid)
+        ))
+      );
       allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isStaff());
       allow create: if isValidId(recordId)
         && isActiveUser()
@@ -1675,6 +2232,32 @@ service cloud.firestore {
             && incoming().status == 'PRESENT'
             && recordId == (incoming().sessionId + '_' + request.auth.uid)
             && get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data.status == 'OPEN'
+            && get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data.classId == incoming().classId
+            && get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data.sessionDate == incoming().sessionDate
+            && (
+              !('expiresAtTs' in get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data)
+              || get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data.expiresAtTs > request.time
+            )
+            && (
+              !('tokenHash' in get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data)
+              || (
+                ('submittedTokenHash' in incoming())
+                && incoming().submittedTokenHash == get(/databases/$(database)/documents/attendanceSessions/$(incoming().sessionId)).data.tokenHash
+                && exists(/databases/$(database)/documents/attendanceCodeTickets/$(incoming().submittedTokenHash))
+                && get(/databases/$(database)/documents/attendanceCodeTickets/$(incoming().submittedTokenHash)).data.active == true
+                && get(/databases/$(database)/documents/attendanceCodeTickets/$(incoming().submittedTokenHash)).data.status == 'OPEN'
+              )
+            )
+            && (
+              (
+                exists(/databases/$(database)/documents/enrollments/$(incoming().classId + '_' + request.auth.uid))
+                && get(/databases/$(database)/documents/enrollments/$(incoming().classId + '_' + request.auth.uid)).data.status == 'ACTIVE'
+              )
+              || (
+                exists(/databases/$(database)/documents/classes/$(incoming().classId))
+                && canReadDomainScopedResource(get(/databases/$(database)/documents/classes/$(incoming().classId)).data)
+              )
+            )
           )
         );
       allow update: if isValidId(recordId) && isStaff() && isValidAttendanceRecord(incoming()) && incoming().sessionId == existing().sessionId && incoming().studentId == existing().studentId && incoming().createdAt == existing().createdAt && incoming().markedBy == request.auth.uid && incoming().updatedAt == request.time;
@@ -1684,7 +2267,21 @@ service cloud.firestore {
     match /attendanceAuditLogs/{logId} {
       allow get: if isValidId(logId) && isStaff();
       allow list: if isStaff();
-      allow create: if isValidId(logId) && isStaff() && isValidAttendanceAuditLog(incoming()) && incoming().actorId == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(logId)
+        && isValidAttendanceAuditLog(incoming())
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          isStaff()
+          || (
+            isActiveUser()
+            && incoming().studentId == request.auth.uid
+            && incoming().previousStatus == 'UNMARKED'
+            && incoming().newStatus == 'PRESENT'
+            && incoming().recordId == (incoming().sessionId + '_' + request.auth.uid)
+            && existsAfter(/databases/$(database)/documents/attendanceRecords/$(incoming().recordId))
+          )
+        );
       allow update, delete: if false;
     }
 
@@ -2151,6 +2748,71 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(todoId) && isOwner(existing().uid);
+    }
+
+    // Graders System: Campus-scoped Grade-Level Cohort Promotions (Admin approval required)
+    match /gradersPromotions/{promoId} {
+      allow get: if isValidId(promoId)
+        && isActiveUser()
+        && (
+          isAdmin()
+          || existing().studentId == request.auth.uid
+          || (isTeacher() && (!('schoolId' in userDoc()) || userDoc().schoolId == '' || existing().schoolId == userDoc().schoolId))
+        );
+      allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isStaff());
+      allow create: if isValidId(promoId)
+        && isStaff()
+        && isValidGraderPromotion(incoming())
+        && incoming().proposedBy == request.auth.uid
+        && incoming().decisionStatus == 'PROPOSED'
+        && !('approvedBy' in incoming())
+        && (isAdmin() || !('schoolId' in userDoc()) || userDoc().schoolId == '' || incoming().schoolId == userDoc().schoolId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(promoId)
+        && isAdmin()
+        && isValidGraderPromotion(incoming())
+        && incoming().schoolId == existing().schoolId
+        && incoming().studentId == existing().studentId
+        && incoming().proposedBy == existing().proposedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().approvedBy == request.auth.uid
+        && incoming().decisionStatus in ['APPROVED', 'HELD', 'REJECTED']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['decisionStatus', 'approvedBy', 'approvedByName', 'remarks', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(promoId) && isAdmin();
+    }
+
+    // Graders System: Tamper-Evident Official Student GPA Transcripts (Admin lock protection)
+    match /transcriptRecords/{recordId} {
+      allow get: if isValidId(recordId)
+        && isActiveUser()
+        && (
+          isAdmin()
+          || existing().studentId == request.auth.uid
+          || (isTeacher() && (!('schoolId' in userDoc()) || userDoc().schoolId == '' || existing().schoolId == userDoc().schoolId))
+        );
+      allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || isStaff());
+      allow create: if isValidId(recordId)
+        && isStaff()
+        && isValidTranscriptRecord(incoming())
+        && incoming().publishedBy == request.auth.uid
+        && (isAdmin() || (incoming().locked == false && (!('schoolId' in userDoc()) || userDoc().schoolId == '' || incoming().schoolId == userDoc().schoolId)))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(recordId)
+        && isStaff()
+        && isValidTranscriptRecord(incoming())
+        && incoming().schoolId == existing().schoolId
+        && incoming().studentId == existing().studentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().publishedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (existing().locked == false && incoming().locked == false && (!('schoolId' in userDoc()) || userDoc().schoolId == '' || existing().schoolId == userDoc().schoolId))
+        );
+      allow delete: if isValidId(recordId) && isAdmin();
     }
   }
 }

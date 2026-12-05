@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  Image as ImageIcon,
   Printer,
   QrCode,
   RefreshCw,
@@ -15,20 +16,23 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import jsQR from 'jsqr';
 import QRCode from 'qrcode';
-import { addDoc, collection, doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { addDoc, collection, doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
   connectWorkspaceScopes,
   db,
-  handleFirestoreError,
-  OperationType,
 } from '../../lib/firebase';
 import {
   createRecord,
+  createSecureAttendanceSession,
   logAuditEvent,
+  submitStudentAttendanceCheckIn,
   syncGoogleClassroomCourseAndRoster,
+  toggleSecureAttendanceSessionStatus,
   updateRecord,
 } from '../../lib/firestoreService';
+import { trackAsyncActivity } from '../../lib/portalActivityBus';
 import { listClassroomCourses, listClassroomStudents } from '../../lib/workspace';
 import { BrandLogo, resolveSchoolLogo } from '../../lib/branding';
 import { exportToCsv, printReportPdf } from '../../lib/exportUtils';
@@ -38,6 +42,7 @@ import {
   AttendanceAuditLog,
   AttendanceRecord,
   AttendanceSession,
+  AttendanceSessionSecret,
   Enrollment,
   School,
   SchoolClass,
@@ -83,6 +88,7 @@ export const SmartAttendView: React.FC<
     subjects?: Subject[];
     enrollments: Enrollment[];
     sessions: AttendanceSession[];
+    sessionSecrets?: AttendanceSessionSecret[];
     records: AttendanceRecord[];
     auditLogs: AttendanceAuditLog[];
     allUsers: UserProfile[];
@@ -97,6 +103,7 @@ export const SmartAttendView: React.FC<
   subjects = [],
   enrollments,
   sessions,
+  sessionSecrets = [],
   records,
   auditLogs,
   allUsers,
@@ -213,12 +220,17 @@ export const SmartAttendView: React.FC<
   const [durationMins, setDurationMins] = useState(20);
   const [creatingSession, setCreatingSession] = useState(false);
   const [qrImages, setQrImages] = useState<Record<string, string>>({});
+  const [localSecretTokens, setLocalSecretTokens] = useState<Record<string, string>>({});
 
   const [tokenInput, setTokenInput] = useState('');
   const [cameraActive, setCameraActive] = useState(false);
+  const [scanningPhoto, setScanningPhoto] = useState(false);
   const [checkingIn, setCheckingIn] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const scanRafRef = useRef<number | null>(null);
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const qrPhotoInputRef = useRef<HTMLInputElement | null>(null);
 
   // ---------------------------------------------------------------------------
   // Student Roster Table State
@@ -233,71 +245,206 @@ export const SmartAttendView: React.FC<
   const [syncingClassroom, setSyncingClassroom] = useState(false);
   const [classroomSyncError, setClassroomSyncError] = useState<string | null>(null);
 
+  const sessionTokenMap = useMemo(() => {
+    const map: Record<string, string> = { ...localSecretTokens };
+    sessionSecrets.forEach((sec) => {
+      if (sec.sessionId && sec.qrToken) {
+        map[sec.sessionId] = sec.qrToken;
+      }
+    });
+    sessions.forEach((s) => {
+      if (!map[s.id] && s.qrToken) {
+        map[s.id] = s.qrToken;
+      }
+    });
+    return map;
+  }, [localSecretTokens, sessionSecrets, sessions]);
+
   useEffect(() => {
+    if (!isStaff) return;
     sessions.slice(0, 6).forEach((s) => {
-      if (!qrImages[s.id]) {
-        QRCode.toDataURL(`EDU:${s.id}:${s.qrToken}`, { width: 220, margin: 1 })
+      const token = sessionTokenMap[s.id];
+      if (token && !qrImages[s.id]) {
+        QRCode.toDataURL(`EDU:${s.id}:${token}`, { width: 220, margin: 1 })
           .then((url) => setQrImages((prev) => ({ ...prev, [s.id]: url })))
           .catch(() => {});
       }
     });
-  }, [sessions, qrImages]);
+  }, [isStaff, sessions, sessionTokenMap, qrImages]);
+
+  const extractTokenFromQrPayload = (rawValue: string): string => {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith('EDU:')) {
+      const parts = trimmed.split(':');
+      return (parts[parts.length - 1] || trimmed).trim();
+    }
+    return trimmed;
+  };
+
+  const stopCamera = () => {
+    if (scanRafRef.current !== null) {
+      cancelAnimationFrame(scanRafRef.current);
+      scanRafRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  };
 
   useEffect(() => {
     return () => {
+      if (scanRafRef.current !== null) cancelAnimationFrame(scanRafRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
   }, []);
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+  useEffect(() => {
+    if (!cameraActive || !streamRef.current) return;
+    let active = true;
+    const vid = videoRef.current;
+    if (vid && vid.srcObject !== streamRef.current) {
+      vid.srcObject = streamRef.current;
+      void vid.play().catch(() => {});
     }
-    setCameraActive(false);
-  };
 
-  const startCamera = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      setCameraActive(true);
-      setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-        }
-      }, 60);
-
-      const win = window as unknown as {
-        BarcodeDetector?: new (opts: { formats: string[] }) => {
-          detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
-        };
+    const win = window as unknown as {
+      BarcodeDetector?: new (opts: { formats: string[] }) => {
+        detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
       };
-      if (win.BarcodeDetector) {
-        const detector = new win.BarcodeDetector({ formats: ['qr_code'] });
-        const scanTick = async () => {
-          if (!streamRef.current || !videoRef.current) return;
+    };
+    const detector = win.BarcodeDetector
+      ? new win.BarcodeDetector({ formats: ['qr_code'] })
+      : null;
+    let lastDecodeMs = 0;
+
+    const scanTick = async (ts: number) => {
+      if (!active || !streamRef.current) return;
+      const v = videoRef.current;
+      if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && ts - lastDecodeMs >= 130) {
+        lastDecodeMs = ts;
+        let decodedValue = '';
+
+        if (detector) {
           try {
-            const codes = await detector.detect(videoRef.current);
+            const codes = await detector.detect(v);
             if (codes.length > 0 && codes[0].rawValue) {
-              setTokenInput(codes[0].rawValue);
-              stopCamera();
-              notify('QR code scanned! Confirm check-in below.', 'success');
-              return;
+              decodedValue = codes[0].rawValue;
             }
           } catch {
-            // Continue polling
+            // Fall through to jsQR
           }
-          if (streamRef.current) {
-            requestAnimationFrame(scanTick);
+        }
+
+        if (!decodedValue) {
+          try {
+            const canvas = qrCanvasRef.current || document.createElement('canvas');
+            qrCanvasRef.current = canvas;
+            const targetW = Math.min(640, v.videoWidth);
+            const targetH = Math.round((targetW / v.videoWidth) * v.videoHeight);
+            if (canvas.width !== targetW || canvas.height !== targetH) {
+              canvas.width = targetW;
+              canvas.height = targetH;
+            }
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(v, 0, 0, targetW, targetH);
+              const imgData = ctx.getImageData(0, 0, targetW, targetH);
+              const code = jsQR(imgData.data, imgData.width, imgData.height, {
+                inversionAttempts: 'dontInvert',
+              });
+              if (code?.data) {
+                decodedValue = code.data;
+              }
+            }
+          } catch {
+            // Ignore frame error
           }
-        };
-        requestAnimationFrame(scanTick);
+        }
+
+        if (decodedValue) {
+          setTokenInput(extractTokenFromQrPayload(decodedValue));
+          stopCamera();
+          notify('QR code scanned! Confirm check-in below.', 'success');
+          return;
+        }
       }
+      if (active && streamRef.current) {
+        scanRafRef.current = requestAnimationFrame(scanTick);
+      }
+    };
+
+    scanRafRef.current = requestAnimationFrame(scanTick);
+    return () => {
+      active = false;
+      if (scanRafRef.current !== null) {
+        cancelAnimationFrame(scanRafRef.current);
+        scanRafRef.current = null;
+      }
+    };
+  }, [cameraActive]);
+
+  const startCamera = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      notify('Live camera unavailable in this browser. Upload a QR photo or enter the code manually.', 'info');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCameraActive(true);
     } catch {
-      notify('Camera permission unavailable. Enter the session QR code manually below.', 'error');
+      notify('Camera permission denied or blocked. Use "Scan QR Photo" or enter the code manually.', 'error');
+    }
+  };
+
+  const handleScanQrPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setScanningPhoto(true);
+    try {
+      const bitmapUrl = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Invalid image file.'));
+        el.src = bitmapUrl;
+      });
+      URL.revokeObjectURL(bitmapUrl);
+
+      const scale = Math.min(1, 960 / Math.max(img.width, img.height, 1));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas unavailable.');
+      ctx.drawImage(img, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const result = jsQR(imageData.data, imageData.width, imageData.height, {
+        inversionAttempts: 'attemptBoth',
+      });
+      if (!result?.data) {
+        notify('No QR code detected in that photo. Try a clearer crop or enter the 6-character code.', 'error');
+        return;
+      }
+      setTokenInput(extractTokenFromQrPayload(result.data));
+      notify('QR decoded from photo! Click Check In below.', 'success');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to scan QR photo.', 'error');
+    } finally {
+      setScanningPhoto(false);
     }
   };
 
@@ -308,27 +455,9 @@ export const SmartAttendView: React.FC<
     if (!cls) {
       throw new Error('Select a class before marking student attendance.');
     }
-    const qrToken = Math.random().toString(36).slice(2, 8).toUpperCase();
-    const expiresAt = new Date(Date.now() + durationMins * 60_000).toISOString();
-    const createdId = await createRecord('attendanceSessions', {
-      classId: cls.id,
-      className: cls.name,
-      teacherId: user.uid,
-      sessionDate: selectedDate,
-      qrToken,
-      expiresAt,
-      status: 'OPEN',
-    });
-    return {
-      id: createdId,
-      classId: cls.id,
-      className: cls.name,
-      teacherId: user.uid,
-      sessionDate: selectedDate,
-      qrToken,
-      expiresAt,
-      status: 'OPEN',
-    };
+    const created = await createSecureAttendanceSession(user, cls, selectedDate, durationMins);
+    setLocalSecretTokens((prev) => ({ ...prev, [created.session.id]: created.qrToken }));
+    return created.session;
   };
 
   const handleGenerateSession = async () => {
@@ -339,19 +468,10 @@ export const SmartAttendView: React.FC<
     }
     setCreatingSession(true);
     try {
-      const qrToken = Math.random().toString(36).slice(2, 8).toUpperCase();
-      const expiresAt = new Date(Date.now() + durationMins * 60_000).toISOString();
-      const createdId = await createRecord('attendanceSessions', {
-        classId: cls.id,
-        className: cls.name,
-        teacherId: user.uid,
-        sessionDate: selectedDate,
-        qrToken,
-        expiresAt,
-        status: 'OPEN',
-      });
-      setManualSessionOverrideId(createdId);
-      notify(`SmartAttend QR session opened for ${cls.name} (Code: ${qrToken}).`, 'success');
+      const created = await createSecureAttendanceSession(user, cls, selectedDate, durationMins);
+      setLocalSecretTokens((prev) => ({ ...prev, [created.session.id]: created.qrToken }));
+      setManualSessionOverrideId(created.session.id);
+      notify(`SmartAttend QR session opened for ${cls.name} (Code: ${created.qrToken}).`, 'success');
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : 'Unable to open attendance session.', 'error');
     } finally {
@@ -364,50 +484,20 @@ export const SmartAttendView: React.FC<
     const raw = tokenInput.trim();
     if (!raw) return;
 
-    const cleanToken = raw.includes(':') ? raw.split(':').pop() || raw : raw;
-    const match = sessions.find(
-      (s) => s.status === 'OPEN' && (s.qrToken.toUpperCase() === cleanToken.toUpperCase() || s.id === raw)
-    );
-    if (!match) {
-      notify('No open attendance session matches that QR code or token.', 'error');
-      return;
-    }
-    if (new Date(match.expiresAt).getTime() < Date.now()) {
-      notify('This QR attendance session has expired. Ask your teacher for an active code.', 'error');
-      return;
-    }
-
     setCheckingIn(true);
     try {
-      const deterministicId = `${match.id}_${user.uid}`;
-      const existingSnap = await getDoc(doc(db, 'attendanceRecords', deterministicId));
-      if (existingSnap.exists()) {
-        notify('You have already checked in for this class session.', 'info');
-        setTokenInput('');
-        return;
-      }
-
-      await setDoc(doc(db, 'attendanceRecords', deterministicId), {
-        sessionId: match.id,
-        classId: match.classId,
-        className: match.className,
-        studentId: user.uid,
-        studentName: user.displayName,
-        status: 'PRESENT',
-        method: 'QR_SCAN',
-        markedBy: user.uid,
-        sessionDate: match.sessionDate,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const result = await trackAsyncActivity(
+        'Verifying attendance code & class enrollment...',
+        () => submitStudentAttendanceCheckIn(user, raw, sessions, records)
+      );
       setTokenInput('');
-      notify(`Checked in PRESENT for ${match.className}!`, 'success');
-    } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.CREATE, 'attendanceRecords');
-      } catch {
-        notify(err instanceof Error ? err.message : 'Unable to check in right now.', 'error');
+      if (result.status === 'ALREADY_CHECKED_IN') {
+        notify(`You are already checked in PRESENT for ${result.className}.`, 'info');
+      } else {
+        notify(`Checked in PRESENT for ${result.className}!`, 'success');
       }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : 'Unable to check in right now.', 'error');
     } finally {
       setCheckingIn(false);
     }
@@ -659,7 +749,7 @@ export const SmartAttendView: React.FC<
             });
           }
           if (sess.status === 'OPEN') {
-            await updateRecord('attendanceSessions', sess.id, { status: 'CLOSED' });
+            await toggleSecureAttendanceSessionStatus(user, sess, 'CLOSED');
           }
           await logAuditEvent({
             actorId: user.uid,
@@ -828,9 +918,9 @@ export const SmartAttendView: React.FC<
             })()}
           </div>
           <MemphisIllustration
-            scene="teaching"
-            className="hidden h-14 w-20 shrink-0 md:block"
-            imgClassName="h-full w-full object-contain bg-white p-0.5"
+            scene="attendance"
+            className="hidden h-14 w-24 shrink-0 md:block"
+            imgClassName="h-full w-full object-cover bg-white"
           />
           <div>
             <h2 className="font-display text-xl font-bold text-slate-900 dark:text-white">
@@ -1049,23 +1139,52 @@ export const SmartAttendView: React.FC<
       {user.role === 'STUDENT' && (
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-6 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
                 Check In to Class
               </h3>
-              <button
-                type="button"
-                onClick={cameraActive ? stopCamera : startCamera}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700"
-              >
-                <Camera className="h-3.5 w-3.5" />
-                <span>{cameraActive ? 'Stop Camera' : 'Scan with Camera'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  ref={qrPhotoInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={handleScanQrPhoto}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => qrPhotoInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700"
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Scan QR Photo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={cameraActive ? stopCamera : startCamera}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <span>{cameraActive ? 'Stop Camera' : 'Scan with Camera'}</span>
+                </button>
+              </div>
             </div>
 
             {cameraActive && (
-              <div className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-black dark:border-slate-800">
+              <div className="relative mt-3 overflow-hidden rounded-xl border border-slate-200 bg-black dark:border-slate-800">
                 <video ref={videoRef} autoPlay playsInline muted className="h-52 w-full object-cover" />
+                <span aria-hidden="true" className="scan-beam-line pointer-events-none" />
+                <div className="bg-slate-900/90 px-3 py-1.5 text-center font-mono text-[10px] text-emerald-300">
+                  Point camera at teacher&apos;s QR code — auto-detecting across all browsers
+                </div>
+              </div>
+            )}
+
+            {scanningPhoto && (
+              <div className="mt-3 space-y-1.5 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-200">
+                <span>Scanning QR photo locally...</span>
+                <div className="scan-sweep-bar h-1.5 w-full bg-blue-100 dark:bg-slate-800" />
               </div>
             )}
 
@@ -1136,7 +1255,7 @@ export const SmartAttendView: React.FC<
                 <p className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
                   {activeClass?.schoolName || accountSchool?.name || 'Partner School'} · {selectedDate} ·{' '}
                   {activeSession
-                    ? `Session ${activeSession.qrToken} (${activeSession.status})`
+                    ? `Session ${sessionTokenMap[activeSession.id] || 'SECURED'} (${activeSession.status})`
                     : 'Auto-creates session on first mark'}
                 </p>
               </div>
@@ -1371,7 +1490,7 @@ export const SmartAttendView: React.FC<
                     <option value="">Auto-select session for {selectedDate}</option>
                     {classSessions.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.sessionDate} · {s.qrToken} ({s.status})
+                        {s.sessionDate} · {sessionTokenMap[s.id] || 'SECURED'} ({s.status})
                       </option>
                     ))}
                   </select>
@@ -1387,37 +1506,44 @@ export const SmartAttendView: React.FC<
                 </button>
               </div>
 
-              {classSessions.slice(0, 2).map((s) => (
-                <div
-                  key={s.id}
-                  className="mt-4 flex items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
-                >
-                  {qrImages[s.id] && (
-                    <img src={qrImages[s.id]} alt={`QR ${s.qrToken}`} className="h-24 w-24 rounded-lg bg-white p-1" />
-                  )}
-                  <div className="min-w-0 flex-1 text-xs">
-                    <div className="font-bold text-slate-900 dark:text-white">{s.className}</div>
-                    <div className="mt-1 font-mono text-sm font-bold text-teal-600 dark:text-teal-400">
-                      Code: {s.qrToken}
+              {classSessions.slice(0, 2).map((s) => {
+                const displayToken = sessionTokenMap[s.id] || 'SECURED';
+                return (
+                  <div
+                    key={s.id}
+                    className="mt-4 flex items-center gap-4 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
+                  >
+                    {qrImages[s.id] && (
+                      <img src={qrImages[s.id]} alt={`QR ${displayToken}`} className="h-24 w-24 rounded-lg bg-white p-1" />
+                    )}
+                    <div className="min-w-0 flex-1 text-xs">
+                      <div className="font-bold text-slate-900 dark:text-white">{s.className}</div>
+                      <div className="mt-1 font-mono text-sm font-bold text-teal-600 dark:text-teal-400">
+                        Code: {displayToken}
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
+                        {s.status} · {s.sessionDate}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void toggleSecureAttendanceSessionStatus(
+                            user,
+                            s,
+                            s.status === 'OPEN' ? 'CLOSED' : 'OPEN'
+                          ).catch((err: unknown) =>
+                            notify(err instanceof Error ? err.message : 'Unable to update session.', 'error')
+                          )
+                        }
+                        className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline"
+                      >
+                        <XCircle className="h-3 w-3" />
+                        <span>{s.status === 'OPEN' ? 'Close Session' : 'Reopen Session'}</span>
+                      </button>
                     </div>
-                    <div className="mt-1 font-mono text-[11px] text-slate-500 tabular-nums">
-                      {s.status} · {s.sessionDate}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateRecord('attendanceSessions', s.id, {
-                          status: s.status === 'OPEN' ? 'CLOSED' : 'OPEN',
-                        })
-                      }
-                      className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline"
-                    >
-                      <XCircle className="h-3 w-3" />
-                      <span>{s.status === 'OPEN' ? 'Close Session' : 'Reopen Session'}</span>
-                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
